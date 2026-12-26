@@ -1,3 +1,10 @@
+nvdriver (0.4.1-1) unstable; urgency=medium
+
+  * Essaim OS low-power mining & R620 GSP-RM edition synced with dkms.conf (0.4.1).
+  * Add GDDR7 P5 VRAM ceiling lock, V/F core lock, live PCIe Gen retrain, and R620 power-limit translation.
+
+ -- Essaim OS <noreply@essaimos.com>  Sat, 26 Dec 2026 14:00:00 +0000
+
 nvdriver (0.4.0-1) unstable; urgency=medium
 
   * Initial Debian/Ubuntu DKMS packaging synced with dkms.conf (0.4.0).

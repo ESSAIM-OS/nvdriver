@@ -33,13 +33,20 @@ struct GspClkSnapshot {
     gpc_offset_mhz: i32,
     mem_offset_mhz: i32,
     gpc_max_mhz: u32,
+    mem_max_mhz: u32,
+    force_pcie_gen: u32,
     gpc_map_len: u16,
     mem_map_len: u16,
     max_map_len: u16,
-    _pad: u16,
+    mem_max_map_len: u16,
+    pcie_gen_map_len: u16,
+    gpc_clk_lock: u8,
+    mem_clk_lock: u8,
     gpc_map: [u8; 256],
     mem_map: [u8; 256],
     max_map: [u8; 256],
+    mem_max_map: [u8; 256],
+    pcie_gen_map: [u8; 256],
 }
 
 #[cfg(not(any(test, feature = "host")))]
@@ -117,6 +124,8 @@ unsafe extern "C" {
     fn nv_rs_gsp_clk_override_snapshot(out: *mut GspClkSnapshot);
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_gsp_clk_override_schedule_retry();
+    #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_pci_retrain_upstream_gen(pci: *mut c_void, req_gen: u32) -> i32;
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_laptop_tgp_override_gen() -> u32;
     #[cfg(not(any(test, feature = "host")))]
@@ -244,12 +253,12 @@ fn gsp_clk_any_override_configured() -> bool {
 #[inline(never)]
 fn read_clock_override_targets(
     pci: *mut c_void,
-) -> Option<(u32, nv_rs_core::gpu::gsp_clk_offset::ClockOverrideTargets)> {
+) -> Option<(u32, nv_rs_core::gpu::gsp_clk_offset::PowerOverrideTargets)> {
     use nv_rs_core::gpu::gsp_clk_offset as co;
     #[cfg(not(any(test, feature = "host")))]
     {
-        // Heap-allocate the 792-byte snapshot so one `kernel_param_lock` acquisition captures
-        // generation, globals, and all three per-BDF maps atomically without bloating the stack.
+        // Heap-allocate the 1,316-byte snapshot so one `kernel_param_lock` acquisition captures
+        // generation, globals, lock modes, and all five per-BDF maps atomically off-stack.
         let raw = ga10x_gsp::alloc_zeroed(core::mem::size_of::<GspClkSnapshot>());
         if raw.is_null() {
             return None;
@@ -264,6 +273,10 @@ fn read_clock_override_targets(
         let global_gpc = snap.gpc_offset_mhz;
         let global_mem = snap.mem_offset_mhz;
         let global_max = snap.gpc_max_mhz;
+        let global_mem_max = snap.mem_max_mhz;
+        let global_pcie = snap.force_pcie_gen;
+        let gpc_lock_exact = snap.gpc_clk_lock != 0;
+        let mem_lock_exact = snap.mem_clk_lock != 0;
 
         let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
         // SAFETY: `pci` is a live `struct nv_rs_pci` owned by this `Ga10xGpu`; out pointers
@@ -271,10 +284,14 @@ fn read_clock_override_targets(
         let has_bdf = !pci.is_null()
             && unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) };
         let targets = if !has_bdf {
-            co::ClockOverrideTargets {
+            co::PowerOverrideTargets {
                 gpc_offset_mhz: global_gpc,
                 mem_offset_mhz: global_mem,
                 gpc_max_mhz: co::clamp_gpc_clk_max_mhz(global_max),
+                mem_max_mhz: co::clamp_mem_clk_max_mhz(global_mem_max),
+                pcie_gen: global_pcie.min(5),
+                gpc_lock_exact,
+                mem_lock_exact,
             }
         } else {
             let n_gpc = usize::from(snap.gpc_map_len).min(snap.gpc_map.len());
@@ -307,10 +324,34 @@ fn read_clock_override_targets(
             )
             .unwrap_or(global_max);
 
-            co::ClockOverrideTargets {
+            let n_mem_max = usize::from(snap.mem_max_map_len).min(snap.mem_max_map.len());
+            let raw_mem_max = nv_rs_core::gpu::hbm_clock::parse_bdf_clock_override_bytes(
+                &snap.mem_max_map[..n_mem_max],
+                domain,
+                bus,
+                dev,
+                func,
+            )
+            .unwrap_or(global_mem_max);
+
+            let n_pcie = usize::from(snap.pcie_gen_map_len).min(snap.pcie_gen_map.len());
+            let raw_pcie = nv_rs_core::gpu::pcie_bif::effective_pcie_gen_for_bdf(
+                global_pcie,
+                &snap.pcie_gen_map[..n_pcie],
+                domain,
+                bus,
+                dev,
+                func,
+            );
+
+            co::PowerOverrideTargets {
                 gpc_offset_mhz,
                 mem_offset_mhz,
                 gpc_max_mhz: co::clamp_gpc_clk_max_mhz(raw_max),
+                mem_max_mhz: co::clamp_mem_clk_max_mhz(raw_mem_max),
+                pcie_gen: raw_pcie.min(5),
+                gpc_lock_exact,
+                mem_lock_exact,
             }
         };
         ga10x_gsp::free(raw);
@@ -319,7 +360,7 @@ fn read_clock_override_targets(
     #[cfg(any(test, feature = "host"))]
     {
         let _ = pci;
-        Some((0, co::ClockOverrideTargets::default()))
+        Some((0, co::PowerOverrideTargets::default()))
     }
 }
 
@@ -1136,6 +1177,13 @@ pub(crate) struct Ga10xGpu {
     /// Records the unchanged per-GPU `gpc_clk_max_mhz` target superseded by an external `0x2080_e0af`.
     clk_max_yielded_valid: bool,
     clk_max_yielded_target_mhz: u32,
+    applied_gpc_lock_exact: bool,
+    applied_mem_max_mhz: u32,
+    applied_mem_lock_exact: bool,
+    mem_max_uncertain: bool,
+    mem_max_yielded_valid: bool,
+    mem_max_yielded_target_mhz: u32,
+    applied_pcie_gen: u8,
     /// When each RUSD section the hwmon sample reads last changed (`hwmon_telemetry::RusdFreshness`); reset whenever
     /// the buffer is linked to a GSP-RM.
     pub rusd_fresh: nv_rs_core::gpu::hwmon_telemetry::RusdFreshness,
@@ -1225,6 +1273,8 @@ const CLK_DOMAIN_MEM_BIT: u8 = 1 << 1;
 const CLK_CEILING_BIT: u8 = 1 << 2;
 const CLK_CEILING_ACTIVE_BIT: u8 = 1 << 3;
 const CLK_LOCK_MODE_BIT: u8 = 1 << 4;
+const MEM_CEILING_BIT: u8 = 1 << 5;
+const MEM_CEILING_ACTIVE_BIT: u8 = 1 << 6;
 
 /// Pre-RPC classification of an external RMAPI/NVML clock write against this GPU's sysfs state.
 #[derive(Clone, Copy, Default)]
@@ -1239,7 +1289,7 @@ pub(crate) struct ExternalClockClass {
     pub ext_gpc_delta_khz: i32,
     pub ext_mem_delta_khz: i32,
     /// Per-GPU effective sysfs targets captured before forwarding the external RPC.
-    pub pre_targets: nv_rs_core::gpu::gsp_clk_offset::ClockOverrideTargets,
+    pub pre_targets: nv_rs_core::gpu::gsp_clk_offset::PowerOverrideTargets,
 }
 
 impl ExternalClockClass {
@@ -1715,10 +1765,19 @@ impl Ga10xGpu {
     /// tracks the companion `0x2080_206f` locked-clock reset independently when clearing to `0`.
     /// Returns `true` if no retry is needed.
     #[inline(never)]
-    fn apply_gpc_clk_max_locked(&mut self, client: u32, subdev: u32, max_mhz: u32) -> bool {
+    fn apply_gpc_clk_max_locked(
+        &mut self,
+        client: u32,
+        subdev: u32,
+        max_mhz: u32,
+        lock_exact: bool,
+    ) -> bool {
         use nv_rs_core::gpu::gsp_clk_offset as co;
 
-        let need_primary = self.clk_max_uncertain || max_mhz != self.applied_gpc_max_mhz;
+        let eff_lock = max_mhz != 0 && lock_exact;
+        let need_primary = self.clk_max_uncertain
+            || max_mhz != self.applied_gpc_max_mhz
+            || eff_lock != self.applied_gpc_lock_exact;
         if !need_primary && !self.clk_lock_reset_pending {
             return true;
         }
@@ -1740,7 +1799,7 @@ impl Ga10xGpu {
             let buf = unsafe {
                 core::slice::from_raw_parts_mut(raw, co::PERF_LIMITS_SET_STATUS_V2_BYTES)
             };
-            freq_khz = match co::encode_gpc_clk_max_ceiling(buf, max_mhz) {
+            freq_khz = match co::encode_gpc_clk_ceiling_with_mode(buf, max_mhz, eff_lock) {
                 Some(khz) => khz,
                 None => {
                     ga10x_gsp::free(raw);
@@ -1764,6 +1823,7 @@ impl Ga10xGpu {
                     let was_active_or_uncertain =
                         self.clk_max_uncertain || self.applied_gpc_max_mhz != 0;
                     self.applied_gpc_max_mhz = max_mhz;
+                    self.applied_gpc_lock_exact = eff_lock;
                     self.clk_max_uncertain = false;
                     self.clk_lock_reset_pending = max_mhz == 0 && was_active_or_uncertain;
                     self.rm_ctrl_cache.invalidate_large(0x2080_a026);
@@ -1830,6 +1890,112 @@ impl Ga10xGpu {
             reset_st,
         );
         primary_ok && reset_ok
+    }
+
+    /// Applies or clears `mem_clk_max_mhz` (`0x78` `DRAM_LOCKED_CLOCKS_MIN` + `0x75`
+    /// `DRAM_LOCKED_CLOCKS_MAX`) via `0x2080_e0af` (`PERF_LIMITS_SET_STATUS_V2`).
+    #[inline(never)]
+    fn apply_mem_clk_max_locked(
+        &mut self,
+        client: u32,
+        subdev: u32,
+        max_mhz: u32,
+        lock_exact: bool,
+    ) -> bool {
+        use nv_rs_core::gpu::gsp_clk_offset as co;
+
+        let eff_lock = max_mhz != 0 && lock_exact;
+        let need_primary = self.mem_max_uncertain
+            || max_mhz != self.applied_mem_max_mhz
+            || eff_lock != self.applied_mem_lock_exact;
+        if !need_primary {
+            return true;
+        }
+        if !self.ctrl_size_matches(
+            co::CMD_PERF_LIMITS_SET_STATUS_V2,
+            co::PERF_LIMITS_SET_STATUS_V2_BYTES,
+        ) {
+            return true;
+        }
+        let raw = ga10x_gsp::alloc_zeroed(co::PERF_LIMITS_SET_STATUS_V2_BYTES);
+        if raw.is_null() {
+            return false;
+        }
+        // SAFETY: `alloc_zeroed` returned `co::PERF_LIMITS_SET_STATUS_V2_BYTES` writable bytes.
+        let buf =
+            unsafe { core::slice::from_raw_parts_mut(raw, co::PERF_LIMITS_SET_STATUS_V2_BYTES) };
+        let freq_khz = match co::encode_mem_clk_ceiling_with_mode(buf, max_mhz, eff_lock) {
+            Some(khz) => khz,
+            None => {
+                ga10x_gsp::free(raw);
+                return true;
+            }
+        };
+        let res = self.rm_control_staged(
+            client,
+            subdev,
+            co::CMD_PERF_LIMITS_SET_STATUS_V2,
+            buf,
+        );
+        ga10x_gsp::free(raw);
+
+        if rm_staged_write_ambiguous(res) {
+            self.mem_max_uncertain = true;
+            self.rm_ctrl_cache.invalidate_large(0x2080_a026);
+        }
+        let mut ok = false;
+        let st = match res {
+            Ok(0) => {
+                self.applied_mem_max_mhz = max_mhz;
+                self.applied_mem_lock_exact = eff_lock;
+                self.mem_max_uncertain = false;
+                self.rm_ctrl_cache.invalidate_large(0x2080_a026);
+                ok = true;
+                0
+            }
+            Ok(s)
+                if nv_rs_core::gpu::hwmon_telemetry::is_permanent_unsupported_rm_status(s) =>
+            {
+                self.applied_mem_max_mhz = max_mhz;
+                self.applied_mem_lock_exact = eff_lock;
+                self.mem_max_uncertain = false;
+                ok = true;
+                u64::from(s)
+            }
+            Ok(s) => u64::from(s),
+            Err((e, _)) => e as u64,
+        };
+        ga10x_gsp::note(
+            self.pci,
+            b"GSP DRAM clock ceiling (max_mhz, freq_khz, lock_exact, status)\0",
+            u64::from(max_mhz),
+            u64::from(freq_khz),
+            u64::from(eff_lock),
+            st,
+        );
+        ok
+    }
+
+    /// Applies or restores live PCIe link-speed target (`0` = native max, `1..=5` = Gen1..Gen5)
+    /// via standard PCI config space `PCI_EXP_LNKCTL2` + upstream bridge `PCI_EXP_LNKCTL_RL`.
+    #[inline(never)]
+    fn apply_pcie_gen_locked(&mut self, req_gen: u32) -> bool {
+        let clamped = req_gen.min(5) as u8;
+        if clamped == self.applied_pcie_gen {
+            return true;
+        }
+        #[cfg(not(any(test, feature = "host")))]
+        {
+            if !self.pci.is_null() {
+                // SAFETY: `self.pci` is a live `struct nv_rs_pci` owned by this `Ga10xGpu`.
+                let rc = unsafe { nv_rs_pci_retrain_upstream_gen(self.pci, u32::from(clamped)) };
+                if rc != 0 && rc != -22 {
+                    return false;
+                }
+            }
+        }
+        self.applied_pcie_gen = clamped;
+        true
     }
 
     /// Reads authoritative firmware clock deltas via `0x2080_9030` (`GET_CONTROL`) for the
@@ -1972,6 +2138,9 @@ impl Ga10xGpu {
             || self.applied_gpc_max_mhz != 0
             || self.clk_max_uncertain
             || self.clk_lock_reset_pending
+            || self.applied_mem_max_mhz != 0
+            || self.mem_max_uncertain
+            || self.applied_pcie_gen != 0
     }
 
     /// Inspects a caller's outgoing RM control payload before forwarding to GSP-RM, capturing
@@ -2059,24 +2228,30 @@ impl Ga10xGpu {
                 pre_targets,
             })
         } else if cmd == co::CMD_PERF_LIMITS_SET_STATUS_V2 {
+            let mut changed_mask = 0u8;
             match co::perf_limits_gpc_max_action(params) {
-                ExternalCeilingAction::None => Ok(ExternalClockClass::default()),
-                ExternalCeilingAction::Disable => {
-                    let (_, pre_targets) = read_clock_override_targets(self.pci).ok_or(0x51u32)?;
-                    Ok(ExternalClockClass {
-                        changed_mask: CLK_CEILING_BIT,
-                        pre_targets,
-                        ..ExternalClockClass::default()
-                    })
-                }
+                ExternalCeilingAction::None => {}
+                ExternalCeilingAction::Disable => changed_mask |= CLK_CEILING_BIT,
                 ExternalCeilingAction::SetActive => {
-                    let (_, pre_targets) = read_clock_override_targets(self.pci).ok_or(0x51u32)?;
-                    Ok(ExternalClockClass {
-                        changed_mask: CLK_CEILING_BIT | CLK_CEILING_ACTIVE_BIT,
-                        pre_targets,
-                        ..ExternalClockClass::default()
-                    })
+                    changed_mask |= CLK_CEILING_BIT | CLK_CEILING_ACTIVE_BIT
                 }
+            }
+            match co::perf_limits_mem_max_action(params) {
+                ExternalCeilingAction::None => {}
+                ExternalCeilingAction::Disable => changed_mask |= MEM_CEILING_BIT,
+                ExternalCeilingAction::SetActive => {
+                    changed_mask |= MEM_CEILING_BIT | MEM_CEILING_ACTIVE_BIT
+                }
+            }
+            if changed_mask == 0 {
+                Ok(ExternalClockClass::default())
+            } else {
+                let (_, pre_targets) = read_clock_override_targets(self.pci).ok_or(0x51u32)?;
+                Ok(ExternalClockClass {
+                    changed_mask,
+                    pre_targets,
+                    ..ExternalClockClass::default()
+                })
             }
         } else if cmd == co::CMD_PERF_LOCKED_CLOCKS_RESET
             && co::is_nvml_locked_clocks_control(params)
@@ -2113,6 +2288,7 @@ impl Ga10xGpu {
             }
             if (ext.changed_mask & CLK_CEILING_BIT) != 0 {
                 self.applied_gpc_max_mhz = 0;
+                self.applied_gpc_lock_exact = false;
                 self.clk_max_uncertain = false;
                 // Only clear a deferred companion `0x2080_206f` reset when NVML installs a newer
                 // active lock (`SetActive`); a `Disable` acknowledgment of `0x76` does not prove
@@ -2123,6 +2299,15 @@ impl Ga10xGpu {
                 if ext.pre_targets.gpc_max_mhz != 0 {
                     self.clk_max_yielded_valid = true;
                     self.clk_max_yielded_target_mhz = ext.pre_targets.gpc_max_mhz;
+                }
+            }
+            if (ext.changed_mask & MEM_CEILING_BIT) != 0 {
+                self.applied_mem_max_mhz = 0;
+                self.applied_mem_lock_exact = false;
+                self.mem_max_uncertain = false;
+                if ext.pre_targets.mem_max_mhz != 0 {
+                    self.mem_max_yielded_valid = true;
+                    self.mem_max_yielded_target_mhz = ext.pre_targets.mem_max_mhz;
                 }
             }
             if (ext.changed_mask & CLK_LOCK_MODE_BIT) != 0 {
@@ -2160,6 +2345,15 @@ impl Ga10xGpu {
                     self.clk_max_yielded_target_mhz = ext.pre_targets.gpc_max_mhz;
                 }
             }
+            if (ext.changed_mask & MEM_CEILING_BIT) != 0
+                && (self.applied_mem_max_mhz != 0 || self.mem_max_uncertain)
+            {
+                self.mem_max_uncertain = true;
+                if ext.pre_targets.mem_max_mhz != 0 {
+                    self.mem_max_yielded_valid = true;
+                    self.mem_max_yielded_target_mhz = ext.pre_targets.mem_max_mhz;
+                }
+            }
         }
     }
 
@@ -2186,9 +2380,15 @@ impl Ga10xGpu {
         if self.clk_max_yielded_valid && self.clk_max_yielded_target_mhz != targets.gpc_max_mhz {
             self.clk_max_yielded_valid = false;
         }
+        if self.mem_max_yielded_valid && self.mem_max_yielded_target_mhz != targets.mem_max_mhz {
+            self.mem_max_yielded_valid = false;
+        }
         let ceiling_suppressed = self.clk_max_yielded_valid
             && targets.gpc_max_mhz != 0
             && self.clk_max_yielded_target_mhz == targets.gpc_max_mhz;
+        let mem_ceiling_suppressed = self.mem_max_yielded_valid
+            && targets.mem_max_mhz != 0
+            && self.mem_max_yielded_target_mhz == targets.mem_max_mhz;
         let offsets_ok = self.apply_clock_offsets_locked(
             client,
             subdev,
@@ -2197,14 +2397,30 @@ impl Ga10xGpu {
         );
         let ceiling_ok = if ceiling_suppressed {
             if self.clk_lock_reset_pending {
-                self.apply_gpc_clk_max_locked(client, subdev, 0)
+                self.apply_gpc_clk_max_locked(client, subdev, 0, false)
             } else {
                 true
             }
         } else {
-            self.apply_gpc_clk_max_locked(client, subdev, targets.gpc_max_mhz)
+            self.apply_gpc_clk_max_locked(
+                client,
+                subdev,
+                targets.gpc_max_mhz,
+                targets.gpc_lock_exact,
+            )
         };
-        if offsets_ok && ceiling_ok {
+        let mem_ceiling_ok = if mem_ceiling_suppressed {
+            true
+        } else {
+            self.apply_mem_clk_max_locked(
+                client,
+                subdev,
+                targets.mem_max_mhz,
+                targets.mem_lock_exact,
+            )
+        };
+        let pcie_ok = self.apply_pcie_gen_locked(targets.pcie_gen);
+        if offsets_ok && ceiling_ok && mem_ceiling_ok && pcie_ok {
             self.clk_overrides_initialized = true;
             self.clk_override_gen = override_gen;
             true

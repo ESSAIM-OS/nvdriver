@@ -4,6 +4,9 @@
 
 > **Platform:** This is the **Linux** driver repository. For Windows, see **[`nvdriver/nvdriver-windows`](https://github.com/nvdriver/nvdriver-windows)**.<br>
 > **Website:** [nvdriver.io](https://nvdriver.io)
+>
+> [!IMPORTANT]
+> **Unofficial Third-Party Open-Source Driver (`ESSAIM-OS/nvdriver` `0.4.1`)**: `nvdriver` (`nvidia_rs.ko`) is an independent, clean-room community Linux kernel driver and is **NOT provided, certified, affiliated with, or supported by NVIDIA Corporation**. This fork (**`ESSAIM-OS/nvdriver`**, branch `essaim`) adds universal **RTX 50xx (`GB202`–`GB207`)** & **Turing–Ada** low-power GDDR6X/GDDR7 VRAM locking, strict V/F core voltage locking, live runtime PCIe Gen1–Gen5 link retraining, and R620 power-limit / VRAM-thermal RM control translations for compute and mining workloads.
 
 I am taking applications for co-maintainer, if you have been contributing and wish to help maintain this project, please reach out.  eric@quixi.ai
 
@@ -32,6 +35,30 @@ userspace**: `libcuda.so`, `nvidia-smi`/NVML, NVENC/NVDEC, Vulkan/OpenGL, PyTorc
   [docs/FEATURES.md](docs/FEATURES.md).
 - **CUDA, 3D and the Linux desktop.** Compute and UVM, Vulkan/OpenGL, and display output for Wayland/X11 through
   `nvidia_rs_modeset.ko` and `nvidia_rs_drm.ko`, or the stock display modules through a bridge.
+
+---
+
+## Essaim OS Low-Power & Mining Optimizations (`0.4.1`, RTX 50xx / Turing–Blackwell)
+
+All discrete Blackwell **`RTX 50xx`** GPUs (`GB202` RTX 5090, `GB203` RTX 5080 / 5070 Ti, `GB205` RTX 5070, `GB206` RTX 5060 Ti / 5060, `GB207` RTX 5050) and Turing–Ada GSP-RM GPUs share the unified GSP-RM `0x2080_e0af` (`PERF_LIMITS_SET_STATUS_V2`) and PCIe `LNKCTL2` power controls added in **`0.4.1`**:
+
+| Runtime sysfs parameter (`/sys/module/nvidia_rs/parameters/`) | Purpose |
+|---|---|
+| `mem_clk_max_mhz` / `mem_clk_max_map` | Locks GDDR6/GDDR6X/GDDR7 DRAM (`MCLK`, `0x78` + `0x75` on `CLK_DOMAIN_MCLK = 0x10`), e.g. `0000:01:00.0=810` to drop `RTX 50xx` GDDR7 from `15 001 MHz` (`P0`) into `810 MHz` (`P5`). |
+| `gpc_clk_max_mhz` / `gpc_clk_max_map` + `gpc_clk_lock=1` | Pins `GPCCLK` `MIN == MAX` (`0x79` + `0x76`) at the lowest stable V/F voltage point, paired with `gpc_clk_offset_mhz` / `gpc_clk_offset_map` (`0x2080_d031`). |
+| `force_pcie_gen` / `force_pcie_gen_map` | Runtime-writable (`0644`) live PCIe Gen1–Gen5 link retraining (`1` = `2.5 GT/s` Gen1 during mining, `0` = automatic restore to native Gen4/Gen5). |
+| `idle_pstate_delay_s=2` | Steps idle headless GPUs down to `P8` (`180 MHz` core / `405 MHz` GDDR7 / `800 mV`) within 2 seconds. |
+| R620 `0x2080_a61a`, `0x2080_e61b`, `0x2080_853a` | Enables native R620 (`620.70.x`) NVML `nvidia-smi -pl <W>` power limits, memory clock queries, and GDDR7 VRAM thermal channel telemetry on R580 GSP-RM. |
+
+### Live Silicon Benchmark — `2× NVIDIA GeForce RTX 5080` (`GB203`, Debian 13 / Linux `6.12`)
+
+| Configuration (`pearlhash` compute) | Core / GDDR7 Clocks | P-State & PCIe | `2× GPU` Power | Hashrate (`2× GPU`) | Efficiency |
+|---|---|---|---|---|---|
+| Stock `nvdriver 0.4.0` (`2700 / +500`, unlocked VRAM) | `2692 / 15 001 MHz` | `P0` · PCIe `Gen 5` | `391.9 – 395.2 W` (`47.1 W` VRAM standby) | `461.2 TH/s` | `1.177 TH/s/W` |
+| Official `nvidia.ko` `620.70.10` (`2700 / +500 / -lmc 810`) | `2685 / 810 MHz` | `P5` · PCIe `Gen 2` | `389.5 W` | `457.0 TH/s` | `1.173 TH/s/W` |
+| **`ESSAIM-OS/nvdriver 0.4.1` Max (`2700 / +500 / mem 810`)** | `2692 / 810 MHz` | `P5` · PCIe `Gen 1/2` | **`384.1 – 389.5 W`** (**`19.2 W` VRAM standby, `-59 %`**) | **`459.2 – 461.4 TH/s`** | **`1.202 TH/s/W`** |
+| **`ESSAIM-OS/nvdriver 0.4.1` Eco (`2505 / +500 / mem 810`)** | `2492 / 810 MHz` (`838 mV`) | `P5` · PCIe `Gen 1` | **`332.1 W` (`166.0 W/GPU`, `-63 W`)** | **`422.6 TH/s`** | **`1.272 TH/s/W` (`+8.1 %`)** |
+| **`ESSAIM-OS/nvdriver 0.4.1` Idle (miner stopped, 2 s)** | `180 / 405 MHz` (`800 mV`) | `P8` · PCIe `Gen 5` restored | **`20.0 – 20.7 W` (`10.0 W/GPU`)** | — | — |
 
 ---
 

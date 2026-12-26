@@ -497,9 +497,12 @@ pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
         0x2080_852f => Some(844),
         // 620.85.02 sizes (stock `nvidia-smi -q` on an RTX 3090): THERMAL_DEVICE_GET_INFO, 0x2080_a0f1
         0x2080_8536 => Some(24_532),
+        0x2080_853a => Some(17_392),
         0x2080_a0f1 => Some(9_216),
         0x2080_a612 => Some(54_352),
         0x2080_a618 => Some(20_512),
+        0x2080_a61a => Some(13_876),
+        0x2080_e61b => Some(13_876),
         0x2081_0108 => Some(1_376),
         _ => None,
     }
@@ -3422,10 +3425,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 request.cmd,
                 0x2080_852e | 0x2080_a618 | 0x2080_a61a | ctrl_ext4::CMD_CLK_90B0 | 0x2080_a0a8
             ) && r595_resized_control(request.cmd) == Some(request.params_size))
-            // The 620 THERMAL_DEVICE_GET_INFO and 0x2080_a0f1 layouts are translated
-            // only on the GSP route, like the R610 ones.
-            || (matches!(request.cmd, 0x2080_8536 | 0x2080_a0f1)
-                && r620_resized_control(request.cmd) == Some(request.params_size));
+            // The 620 THERMAL_DEVICE_GET_INFO, THERMAL_CHANNEL_GET_INFO, 0x2080_a0f1,
+            // 0x2080_a61a and 0x2080_e61b layouts are translated only on the GSP route.
+            || (matches!(
+                request.cmd,
+                0x2080_8536 | 0x2080_853a | 0x2080_a0f1 | 0x2080_a61a | 0x2080_e61b
+            ) && r620_resized_control(request.cmd) == Some(request.params_size));
         if active == abi::Abi::R580
             && gsp_only_size
             && !control_info(request.cmd).is_some_and(|m| m.param_size == request.params_size)
