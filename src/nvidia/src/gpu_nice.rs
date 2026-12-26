@@ -31,6 +31,8 @@ pub const PREEMPT_AMBIGUOUS_BACKOFF: u8 = 4;
 
 /// Default TSG timeslice in microseconds (`128 << 3` from `kfifoChannelGroupGetDefaultTimeslice_GV100`).
 pub const DEFAULT_TIMESLICE_US: u64 = 1024;
+/// Dedicated mining compute TSG timeslice (`16 ms`), eliminating 1 ms runlist quantum churn.
+pub const MINING_TIMESLICE_US: u64 = 16_384;
 
 /// RM control command IDs verified against `ctrla06c.h`, `ctrla06fgpfifo.h`, and `ctrl2080gr.h`.
 pub const CMD_TSG_SET_TIMESLICE: u32 = 0xa06c_0103;
@@ -497,6 +499,7 @@ pub struct GlobalPolicyConfig {
     pub auto_nice: bool,
     pub desktop_boost: bool,
     pub preempt_policy: bool,
+    pub mining_mode: bool,
 }
 
 impl GlobalPolicyConfig {
@@ -505,6 +508,7 @@ impl GlobalPolicyConfig {
             auto_nice: true,
             desktop_boost: true,
             preempt_policy: true,
+            mining_mode: false,
         }
     }
 }
@@ -581,6 +585,24 @@ pub fn policy_for(
     engine_kind: EngineKind,
     cfg: GlobalPolicyConfig,
 ) -> TsgSchedulePolicy {
+    if cfg.mining_mode
+        && !is_desktop
+        && !matches!(explicit_override, Some(ov) if ov.as_i32() >= 5)
+    {
+        return TsgSchedulePolicy {
+            class: GpuPrioClass::Realtime,
+            effective_nice: GpuNice::clamp(match explicit_override {
+                Some(ov) => ov.as_i32(),
+                None => -19,
+            }),
+            interleave: InterleaveLevel::High,
+            timeslice_us: MINING_TIMESLICE_US,
+            preempt_on_demote: false,
+            gfx_preempt_mode: GfxPreemptMode::Wfi,
+            compute_preempt_mode: ComputePreemptMode::Wfi,
+        };
+    }
+
     let base_nice = match explicit_override {
         Some(ov) => ov,
         None if cfg.auto_nice => GpuNice::clamp(linux_nice),
@@ -4094,6 +4116,7 @@ mod tests {
             auto_nice: false,
             desktop_boost: false,
             preempt_policy: true,
+            mining_mode: false,
         });
         let sync3 = tbl.pop_next_sync().unwrap();
         assert_eq!(sync3.policy.class, GpuPrioClass::Normal);
@@ -4485,6 +4508,7 @@ mod tests {
             auto_nice: true,
             desktop_boost: true,
             preempt_policy: false,
+            mining_mode: false,
         });
         let after_toggle = tbl.pop_next_sync().unwrap();
         assert!(!after_toggle.sched_now);
@@ -4805,6 +4829,7 @@ mod tests {
             auto_nice: true,
             desktop_boost: false,
             preempt_policy: true,
+            mining_mode: false,
         });
         let pol = tbl
             .register_tsg(
@@ -5604,6 +5629,7 @@ mod tests {
             auto_nice: true,
             desktop_boost: false,
             preempt_policy: true,
+            mining_mode: false,
         });
         let pol = tbl
             .register_tsg(
@@ -7064,5 +7090,40 @@ mod tests {
                 .any(|t| t.active && t.handle == 0x11 && !t.interleave_fallback),
             "AppliedUnweightedFallback on initial alloc must not confirm interleave_fallback"
         );
+    }
+
+    #[test]
+    fn mining_mode_grants_wfi_high_interleave_and_16ms_timeslice_regardless_of_host_nice() {
+        let mut cfg = GlobalPolicyConfig::default_enabled();
+        cfg.mining_mode = true;
+
+        for host_nice in [0, 5, 10, 19] {
+            let pol = policy_for(
+                host_nice,
+                false,
+                true,
+                None,
+                EngineKind::Graphics,
+                cfg,
+            );
+            assert_eq!(pol.class, GpuPrioClass::Realtime);
+            assert_eq!(pol.interleave, InterleaveLevel::High);
+            assert_eq!(pol.timeslice_us, MINING_TIMESLICE_US);
+            assert!(!pol.preempt_on_demote);
+            assert_eq!(pol.gfx_preempt_mode, GfxPreemptMode::Wfi);
+            assert_eq!(pol.compute_preempt_mode, ComputePreemptMode::Wfi);
+        }
+
+        // Explicit admin demotion (`override >= +5`) still yields cleanly.
+        let demoted = policy_for(
+            0,
+            false,
+            true,
+            GpuNice::new(10),
+            EngineKind::Graphics,
+            cfg,
+        );
+        assert_eq!(demoted.interleave, InterleaveLevel::Low);
+        assert_eq!(demoted.compute_preempt_mode, ComputePreemptMode::Cilp);
     }
 }

@@ -52,6 +52,7 @@ u64 nv_rs_rmapi_console_size(struct pci_dev *pdev);
 
 int nv_rs_rmapi_node_init(void);
 void nv_rs_rmapi_node_exit(void);
+bool nv_rs_mining_mode(void);
 void nv_rs_rmapi_stop_backing_reclaim(void);
 /* Query after RM node initialization, before publishing UVM compatibility names. */
 bool nv_rs_rmapi_owns_standard_nodes(void);

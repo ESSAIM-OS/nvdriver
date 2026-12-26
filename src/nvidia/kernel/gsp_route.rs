@@ -66,6 +66,8 @@ unsafe extern "C" {
         sample: *const nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
     );
     #[cfg(not(test))]
+    fn nv_rs_hwmon_update_fan(gpu_id: u32, fan_mask: u32, pwm_0_255: u32, rpm: u32);
+    #[cfg(not(test))]
     fn nv_rs_unlock_nvenc_sessions() -> bool;
     #[cfg(not(test))]
     fn nv_rs_disable_cuda_p2() -> bool;
@@ -4799,10 +4801,23 @@ pub(crate) fn pre_for_file(
         0x2080_1210 if params.len() >= 32 => {
             let flags = rd(params, 0);
             let h_channel = rd(params, 4);
-            let gfxp_mode = rd(params, 8);
-            let cilp_mode = rd(params, 12);
+            let raw_gfxp = rd(params, 8);
+            let raw_cilp = rd(params, 12);
+            let mining_wfi = node.gpu_nice.config().mining_mode;
+            let gfxp_mode = if mining_wfi && (flags & 2) != 0 && raw_gfxp <= 2 {
+                0
+            } else {
+                raw_gfxp
+            };
+            let cilp_mode = if mining_wfi && (flags & 1) != 0 && raw_cilp <= 2 {
+                0
+            } else {
+                raw_cilp
+            };
             let p = scratch(32);
             fw::copy(p, &params[..32]);
+            wr(p, 8, gfxp_mode);
+            wr(p, 12, cilp_mode);
             let reply = g.rm_control_staged(client, object, cmd, p);
             if is_ga10x_ambiguous_staged(reply) {
                 use nv_rs_core::gpu_nice::ChannelModeWriteResult;
@@ -5270,6 +5285,9 @@ pub(crate) fn pre_for_file(
             }
             let _ = (m.gpu, sample);
         }
+        if cmd == 0x2080_852f {
+            sync_hwmon_from_gsp_reply(node, m.gpu, cmd, params);
+        }
     }
     if copied_back {
         if cmd == nv_rs_core::rmapi::ctrl_ext5::CMD_MC_0808 && m.class == 0x2080 && !g.gmc() {
@@ -5489,7 +5507,13 @@ fn forward_r620_resized_gsp(
             if st == 0 {
                 if matches!(
                     cmd,
-                    0x2080_0513 | 0x2080_8546 | 0x2080_9004 | 0x2080_a097 | 0x2080_a613 | 0x2080_a61f
+                    0x2080_0513
+                        | 0x2080_852f
+                        | 0x2080_8546
+                        | 0x2080_9004
+                        | 0x2080_a097
+                        | 0x2080_a613
+                        | 0x2080_a61f
                 ) {
                     sync_hwmon_from_gsp_reply(node, gpu_id, cmd, v580);
                 }
@@ -6122,6 +6146,24 @@ fn sync_hwmon_from_gsp_reply(node: &mut Node, gpu_id: u32, cmd: u32, params: &[u
                 }
                 sample.mem_util_pct = pct.min(100);
                 sample.valid_mask |= ht::VALID_MEM_UTIL;
+            }
+        }
+        0x2080_852f => {
+            if params.len() >= nv_rs_core::rmapi::r620_translate::SIZE_580_FAN_COOLER_STATUS {
+                let obj_mask = rd(params, 0x04) & 0xffff;
+                if obj_mask != 0 {
+                    let slot = obj_mask.trailing_zeros() as usize;
+                    let base = 0x08 + slot * 48;
+                    let rpm = rd(params, base + 0x04);
+                    let fxp16 = rd(params, base + 0x18).min(0x1_0000);
+                    let pwm_0_255 = ((u64::from(fxp16) * 255 + 0x8000) >> 16) as u32;
+                    let fan_mask = 1u32 | if rpm > 0 { 2u32 } else { 0u32 };
+                    #[cfg(not(test))]
+                    unsafe {
+                        nv_rs_hwmon_update_fan(gpu_id, fan_mask, pwm_0_255.min(255), rpm);
+                    }
+                    let _ = (gpu_id, fan_mask, pwm_0_255, rpm);
+                }
             }
         }
         _ => {}

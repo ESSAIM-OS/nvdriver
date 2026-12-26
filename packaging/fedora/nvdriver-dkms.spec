@@ -2,7 +2,7 @@
 
 Name:           nvdriver-dkms
 # Bump Version and dkms.conf's PACKAGE_VERSION for any change to the DKMS build inputs.
-Version:        0.4.1
+Version:        0.4.2
 Release:        1%{?dist}
 Summary:        Open-source Rust Linux kernel driver for NVIDIA GPUs (DKMS)
 
@@ -566,6 +566,9 @@ fi
 %config(noreplace) %{_sysconfdir}/modprobe.d/nvdriver.conf
 
 %changelog
+* Sat Dec 26 2026 Essaim OS <noreply@essaimos.com> - 0.4.2-1
+- Unlock R620 hardware fan control, add dedicated mining_mode WFI 16 ms compute scheduler, companion PCI D3hot power-gating, and silence UVM open dmesg spam.
+
 * Sat Dec 26 2026 Essaim OS <noreply@essaimos.com> - 0.4.1-1
 - Essaim OS low-power GDDR7 P5 VRAM lock, V/F core lock, live PCIe Gen retrain, and R620 power-limit translation.
 

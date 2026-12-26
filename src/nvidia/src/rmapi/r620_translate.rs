@@ -45,6 +45,7 @@ pub const CMD_NVLINK_GET_PLATFORM_INFO: u32 = 0x2080_3083;
 pub const CMD_FAN_COOLER_GET_INFO: u32 = 0x2080_852e;
 pub const CMD_FAN_COOLER_GET_STATUS: u32 = 0x2080_852f;
 pub const CMD_FAN_COOLER_GET_CONTROL: u32 = 0x2080_8530;
+pub const CMD_FAN_COOLER_SET_CONTROL: u32 = 0x2080_c531;
 pub const CMD_PMGR_PWR_POLICY_GET_INFO: u32 = 0x2080_a618;
 pub const CMD_BINARY_API_108: u32 = 0x2081_0108;
 
@@ -607,9 +608,10 @@ pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
             Some(SIZE_580_FAN_COOLER_INFO)
         }
         (CMD_FAN_COOLER_GET_STATUS, SIZE_620_FAN_COOLER_STATUS) => Some(SIZE_580_FAN_COOLER_STATUS),
-        (CMD_FAN_COOLER_GET_CONTROL, SIZE_595_FAN_COOLER_CONTROL) => {
-            Some(SIZE_580_FAN_COOLER_CONTROL)
-        }
+        (
+            CMD_FAN_COOLER_GET_CONTROL | CMD_FAN_COOLER_SET_CONTROL,
+            SIZE_595_FAN_COOLER_CONTROL,
+        ) => Some(SIZE_580_FAN_COOLER_CONTROL),
         (CMD_PMGR_PWR_MONITOR_GET_INFO, SIZE_620_PMGR_PWR_MONITOR_INFO) => {
             Some(SIZE_580_PMGR_PWR_MONITOR_INFO)
         }
@@ -845,8 +847,42 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
             if r620_in.len() == SIZE_595_FAN_COOLER_CONTROL
                 && v580_out.len() == SIZE_580_FAN_COOLER_CONTROL =>
         {
-            // The mask of the wanted coolers.
+            // The mask of the wanted coolers (+0x0c -> +0x08) and `bDefault` (+0x10 -> +0x0c).
             wr32(v580_out, 0x08, rd32(r620_in, 0x0c));
+            v580_out[0x0c] = core::hint::black_box(r620_in[0x10]);
+            Ok(())
+        }
+        CMD_FAN_COOLER_SET_CONTROL
+            if r620_in.len() == SIZE_595_FAN_COOLER_CONTROL
+                && v580_out.len() == SIZE_580_FAN_COOLER_CONTROL =>
+        {
+            // R595/R620 `SET_CONTROL` (`0x2080_c531`, 980 B -> 912 B): narrow the 20-byte
+            // BOARDOBJGRP_E32 + `bDefault` header to 16 bytes and each active cooler record
+            // from 60 B (`type=3`, +4 B pad, 52 B body) to 56 B (`type=2`, 52 B body).
+            let mask = rd32(r620_in, 0x0c);
+            if (mask >> FAN_COOLER_COUNT) != 0 {
+                return Err(status::INVALID_ARGUMENT.0);
+            }
+            if mask != 0 {
+                v580_out[0x00] = 0xff;
+            }
+            copy(&mut v580_out[0x04..0x08], &r620_in[0x04..0x08]);
+            wr32(v580_out, 0x08, mask);
+            v580_out[0x0c] = core::hint::black_box(r620_in[0x10]);
+            let mut i = 0usize;
+            while i < FAN_COOLER_COUNT {
+                if mask & (1 << i) != 0 {
+                    let s = 0x10 + i * FAN_COOLER_CONTROL_ENTRY_580;
+                    let d = 0x14 + i * FAN_COOLER_CONTROL_ENTRY_595;
+                    if rd32(r620_in, d) != FAN_COOLER_TYPE_595 {
+                        zero(v580_out);
+                        return Err(status::NOT_SUPPORTED.0);
+                    }
+                    wr32(v580_out, s, FAN_COOLER_TYPE_580);
+                    copy(&mut v580_out[s + 4..s + 56], &r620_in[d + 8..d + 60]);
+                }
+                i += 1;
+            }
             Ok(())
         }
         CMD_PMGR_PWR_POLICY_GET_CONTROL
@@ -1346,7 +1382,7 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
             }
             Ok(())
         }
-        CMD_FAN_COOLER_GET_CONTROL
+        CMD_FAN_COOLER_GET_CONTROL | CMD_FAN_COOLER_SET_CONTROL
             if v580_in.len() == SIZE_580_FAN_COOLER_CONTROL
                 && r620_out.len() == SIZE_595_FAN_COOLER_CONTROL =>
         {
@@ -1355,6 +1391,7 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
             wr32(r620_out, 0, 1);
             copy(&mut r620_out[0x04..0x08], &v580_in[0x04..0x08]);
             wr32(r620_out, 0x0c, mask);
+            r620_out[0x10] = core::hint::black_box(v580_in[0x0c]);
             let mut i = 0usize;
             while i < FAN_COOLER_COUNT {
                 if mask & (1 << i) != 0 {
@@ -2079,6 +2116,32 @@ mod tests {
             decode_single_reply(cmd, &last, &mut out),
             Err(status::NOT_SUPPORTED.0)
         );
+
+        // `bDefault` (+0x10 in 595/620 -> +0x0c in 580) and `SET_CONTROL` (`0x2080_c531`) round-trip
+        // for `nvmlDeviceSetFanSpeed_v2` (`bLevelSimActive` at entry+0x10, `levelSim` at entry+0x14)
+        // and `nvmlDeviceSetDefaultFanSpeed_v2` (`bDefault = 1`).
+        let mut def_req = vec![0u8; SIZE_595_FAN_COOLER_CONTROL];
+        wr32(&mut def_req, 0x0c, 0x3);
+        def_req[0x10] = 1;
+        let mut def_580 = vec![0u8; SIZE_580_FAN_COOLER_CONTROL];
+        encode_single_req(CMD_FAN_COOLER_GET_CONTROL, &def_req, &mut def_580).unwrap();
+        assert_eq!(rd32(&def_580, 0x08), 0x3);
+        assert_eq!(def_580[0x0c], 1);
+
+        let mut set_req = stock.clone();
+        set_req[0x14 + 0x10] = 1; // bLevelSimActive = 1
+        wr32(&mut set_req, 0x14 + 0x14, 0xa666); // ~65% FXP16.16
+        let mut set_580 = vec![0u8; SIZE_580_FAN_COOLER_CONTROL];
+        encode_single_req(CMD_FAN_COOLER_SET_CONTROL, &set_req, &mut set_580).unwrap();
+        assert_eq!(set_580[0x00], 0xff);
+        assert_eq!(rd32(&set_580, 0x08), 1);
+        assert_eq!(rd32(&set_580, 0x10), FAN_COOLER_TYPE_580);
+        assert_eq!(set_580[0x10 + 0x0c], 1);
+        assert_eq!(rd32(&set_580, 0x10 + 0x10), 0xa666);
+        let mut set_out = vec![0u8; SIZE_595_FAN_COOLER_CONTROL];
+        decode_single_reply(CMD_FAN_COOLER_SET_CONTROL, &set_580, &mut set_out).unwrap();
+        assert_eq!(set_out[0x14 + 0x10], 1);
+        assert_eq!(rd32(&set_out, 0x14 + 0x14), 0xa666);
     }
 
     include!("r595_reply_vectors.rs");

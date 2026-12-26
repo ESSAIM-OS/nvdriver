@@ -6,7 +6,7 @@
 > **Website:** [nvdriver.io](https://nvdriver.io)
 >
 > [!IMPORTANT]
-> **Unofficial Third-Party Open-Source Driver (`ESSAIM-OS/nvdriver` `0.4.1`)**: `nvdriver` (`nvidia_rs.ko`) is an independent, clean-room community Linux kernel driver and is **NOT provided, certified, affiliated with, or supported by NVIDIA Corporation**. This fork (**`ESSAIM-OS/nvdriver`**, branch `essaim`) adds universal **RTX 50xx (`GB202`–`GB207`)** & **Turing–Ada** low-power GDDR6X/GDDR7 VRAM locking, strict V/F core voltage locking, live runtime PCIe Gen1–Gen5 link retraining, and R620 power-limit / VRAM-thermal RM control translations for compute and mining workloads.
+> **Unofficial Third-Party Open-Source Driver (`ESSAIM-OS/nvdriver` `0.4.2`)**: `nvdriver` (`nvidia_rs.ko`) is an independent, clean-room community Linux kernel driver and is **NOT provided, certified, affiliated with, or supported by NVIDIA Corporation**. This fork (**`ESSAIM-OS/nvdriver`**, branch `essaim`) adds universal **RTX 50xx (`GB202`–`GB207`)** & **Turing–Ada** low-power GDDR6X/GDDR7 VRAM locking, strict V/F core voltage locking, live runtime PCIe Gen1–Gen5 link retraining, native R620 fan curve / power-limit / VRAM-thermal RM translations, a dedicated `mining_mode` WFI `16 ms` compute scheduler, and headless companion PCI `D3hot` power-gating for compute and mining workloads.
 
 I am taking applications for co-maintainer, if you have been contributing and wish to help maintain this project, please reach out.  eric@quixi.ai
 
@@ -38,17 +38,18 @@ userspace**: `libcuda.so`, `nvidia-smi`/NVML, NVENC/NVDEC, Vulkan/OpenGL, PyTorc
 
 ---
 
-## Essaim OS Low-Power & Mining Optimizations (`0.4.1`, RTX 50xx / Turing–Blackwell)
+## Essaim OS Low-Power & Mining Optimizations (`0.4.2`, RTX 50xx / Turing–Blackwell)
 
-All discrete Blackwell **`RTX 50xx`** GPUs (`GB202` RTX 5090, `GB203` RTX 5080 / 5070 Ti, `GB205` RTX 5070, `GB206` RTX 5060 Ti / 5060, `GB207` RTX 5050) and Turing–Ada GSP-RM GPUs share the unified GSP-RM `0x2080_e0af` (`PERF_LIMITS_SET_STATUS_V2`) and PCIe `LNKCTL2` power controls added in **`0.4.1`**:
+All discrete Blackwell **`RTX 50xx`** GPUs (`GB202` RTX 5090, `GB203` RTX 5080 / 5070 Ti, `GB205` RTX 5070, `GB206` RTX 5060 Ti / 5060, `GB207` RTX 5050) and Turing–Ada GSP-RM GPUs share the unified GSP-RM `0x2080_e0af` (`PERF_LIMITS_SET_STATUS_V2`), R620 fan/power translations, and compute scheduler optimizations in **`0.4.2`**:
 
 | Runtime sysfs parameter (`/sys/module/nvidia_rs/parameters/`) | Purpose |
 |---|---|
+| `mining_mode` (`0644`, default `1`) | Dedicated mining compute scheduler: `WFI` preemption (zero `CILP`/`GFXP` trap overhead), `HIGH` runlist interleave, `16 ms` (`16 384 µs`) TSG timeslices, bypasses `4 Hz` `gpu_nice` `rmapi_lock` polling, and gates companion PCI HDMI audio / USB-C functions into `D3hot`. |
 | `mem_clk_max_mhz` / `mem_clk_max_map` | Locks GDDR6/GDDR6X/GDDR7 DRAM (`MCLK`, `0x78` + `0x75` on `CLK_DOMAIN_MCLK = 0x10`), e.g. `0000:01:00.0=810` to drop `RTX 50xx` GDDR7 from `15 001 MHz` (`P0`) into `810 MHz` (`P5`). |
 | `gpc_clk_max_mhz` / `gpc_clk_max_map` + `gpc_clk_lock=1` | Pins `GPCCLK` `MIN == MAX` (`0x79` + `0x76`) at the lowest stable V/F voltage point, paired with `gpc_clk_offset_mhz` / `gpc_clk_offset_map` (`0x2080_d031`). |
 | `force_pcie_gen` / `force_pcie_gen_map` | Runtime-writable (`0644`) live PCIe Gen1–Gen5 link retraining (`1` = `2.5 GT/s` Gen1 during mining, `0` = automatic restore to native Gen4/Gen5). |
 | `idle_pstate_delay_s=2` | Steps idle headless GPUs down to `P8` (`180 MHz` core / `405 MHz` GDDR7 / `800 mV`) within 2 seconds. |
-| R620 `0x2080_a61a`, `0x2080_e61b`, `0x2080_853a` | Enables native R620 (`620.70.x`) NVML `nvidia-smi -pl <W>` power limits, memory clock queries, and GDDR7 VRAM thermal channel telemetry on R580 GSP-RM. |
+| R620 `0x2080_8530`, `0x2080_c531`, `0x2080_a61a`, `0x2080_e61b`, `0x2080_853a` | Unlocks native R620 (`620.70.x`) NVML hardware fan speed & fan curve control (`nvmlDeviceSetFanSpeed_v2` + live `hwmon` `pwm1`/`fan1_input`), `nvidia-smi -pl <W>` power limits, memory clock queries, and GDDR7 VRAM thermal channel telemetry on R580 GSP-RM. |
 
 ### Live Silicon Benchmark — `2× NVIDIA GeForce RTX 5080` (`GB203`, Debian 13 / Linux `6.12`)
 
