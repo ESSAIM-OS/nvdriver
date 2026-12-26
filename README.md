@@ -1,18 +1,20 @@
-# nvdriver
+# nvdriver — Essaim OS Low-Power & Mining Edition (`v0.4.2`)
 
 <img width="2172" height="724" alt="nvdriver" src="https://github.com/user-attachments/assets/a8c2c70c-a365-4ad2-a738-7e89e749555e" />
 
-> **Platform:** This is the **Linux** driver repository. For Windows, see **[`nvdriver/nvdriver-windows`](https://github.com/nvdriver/nvdriver-windows)**.<br>
-> **Website:** [nvdriver.io](https://nvdriver.io)
+> **Essaim OS Integration & Precompiled Packages:** **[essaimos.com](https://essaimos.com)** · **[`ESSAIM-OS/essaim-drivers`](https://github.com/ESSAIM-OS/essaim-drivers)** · **[Low-Power & Mining Guide (`docs/ESSAIM_MINING.md`)](docs/ESSAIM_MINING.md)**<br>
+> **Upstream Project (Linux):** **[`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver)** ([nvdriver.io](https://nvdriver.io)) · *(Windows upstream: [`nvdriver/nvdriver-windows`](https://github.com/nvdriver/nvdriver-windows))*
 
 > [!IMPORTANT]
-> **Unofficial Third-Party Open-Source Driver (`ESSAIM-OS/nvdriver` `0.4.2`)**
+> **Essaim OS Optimized Fork (`v0.4.2`) — Unofficial Third-Party Open-Source Driver (Non-NVIDIA)**
 >
-> `ESSAIM-OS/nvdriver` (`nvidia_rs.ko`) is a community open-source fork of [`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver). It is an independent, clean-room `#![no_std]` Rust Linux kernel driver and is **NOT affiliated with, endorsed, certified, or supported by NVIDIA Corporation**.
+> `ESSAIM-OS/nvdriver` (`nvidia_rs.ko`) is the **Essaim OS low-power & GPU mining optimized fork** of [`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver). It is an independent, clean-room `#![no_std]` Rust Linux kernel driver and is **NOT affiliated with, endorsed, certified, or supported by NVIDIA Corporation** (in Essaim OS, **Official NVIDIA** open kernel modules remain the default recommended driver, and switching to `nvdriver` runs under a 10-minute supervised trial with automatic rollback).
 >
-> This fork (`branch: essaim`, release `v0.4.2`) targets low-power headless compute and GPU mining across **Blackwell `RTX 50xx` (`GB202`–`GB207`)**, **Turing–Ada (`RTX 20xx`–`40xx`)**, and **pre-Turing (`Volta` / `Pascal`)**: adding a dedicated `mining_mode=1` WFI `16 ms` realtime compute scheduler, companion PCI HDMI audio / USB-C `D3hot` power-gating + compliant ASPM L1, native R620 fan speed / fan curve / power-limit / GDDR7 VRAM thermal translations, GDDR7 `P5` `810 MHz` DRAM locking, V/F core voltage locking, and live runtime PCIe Gen1–Gen5 link retraining. See the full standalone guide in **[docs/ESSAIM_MINING.md](docs/ESSAIM_MINING.md)**.
-
-I am taking applications for co-maintainer, if you have been contributing and wish to help maintain this project, please reach out.  eric@quixi.ai
+> **What Essaim OS adds on top of upstream (`branch: essaim`, release `v0.4.2`):**
+> - **Realtime `mining_mode=1` WFI `16 ms` compute scheduler** (eliminates `CILP`/`GFXP` preemption hashrate dips and `4 Hz` `gpu_nice` lock polling — **`+1.52 TH/s` rock-solid** vs stock `nvidia.ko 620.70.10` on `2× RTX 5080`, **`-32 %` kernel RAM**).
+> - **Companion PCI `D3hot` + compliant ASPM L1** (automatically suspends idle GPU HDMI audio / USB-C PCI functions in `P8` idle).
+> - **Full R620 (`620.70.x`) NVML control translations** (`nvidia-smi -pl` power limits, manual/default fan control + live `hwmon` `pwm1`/`fan1_input`, and **GDDR7 VRAM junction temperature** `temp3_input` alongside `12V-2x6` per-pin current monitoring).
+> - **Per-GPU sysfs low-power tuning** across **Blackwell `RTX 50xx` (`GB202`–`GB207`)**, **Turing–Ada (`RTX 20xx`–`40xx`)**, and **pre-Turing (`Volta` / `Pascal`)**: GDDR7 `P5` `810 MHz` DRAM lock, V/F core voltage lock, `2 s` `P8` idle decay, and live runtime PCIe Gen1–Gen5 link retraining. See **[docs/ESSAIM_MINING.md](docs/ESSAIM_MINING.md)**.
 
 **nvdriver** is a clean-room, open-source Linux kernel driver for NVIDIA GPUs, written in `#![no_std]` Rust. It
 builds `nvidia_rs.ko`, a drop-in replacement for NVIDIA's proprietary kernel driver that runs the **unmodified NVIDIA
