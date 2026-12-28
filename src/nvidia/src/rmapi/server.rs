@@ -502,7 +502,6 @@ pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
         0x2080_3083 => Some(40),
         0x2080_852e => Some(1_432),
         0x2080_852f => Some(844),
-        0x2080_8530 => Some(980),
         // 620.85.02 CLK client domains info (`libnvidia-ml.so.620.85.02`, 620 `gsp_ga10x.bin` export table)
         0x2080_9029 => Some(908),
         // 620.85.02 clock-domain GET_CONTROL / SET_CONTROL (`libnvidia-ml.so.620.85.02`, `libnvidia-api.so.1`,
@@ -519,10 +518,9 @@ pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
         0x2080_a612 => Some(54_352),
         0x2080_a618 => Some(20_512),
         0x2080_a61a => Some(13_876),
-        0x2080_c531 => Some(980),
         0x2080_e61b => Some(13_876),
         0x2081_0108 => Some(1_376),
-        _ => None,
+        _ => shared_fan_control_size(cmd),
     }
 }
 
@@ -557,12 +555,23 @@ pub const fn r595_resized_control(cmd: u32) -> Option<u32> {
         0x2080_019f => Some(400),
         0x2080_3002 => Some(13_864),
         0x2080_852e => Some(596),
-        0x2080_8530 => Some(980),
-        0x2080_c531 => Some(980),
         0x2080_a618 => Some(8_632),
         0x2080_a61a => Some(6_356),
         0x2080_90b0 => Some(1_056),
         0x2080_a0a8 => Some(23_180),
+        _ => shared_fan_control_size(cmd),
+    }
+}
+
+const fn shared_fan_control_size(cmd: u32) -> Option<u32> {
+    use super::r620_translate::{
+        CMD_FAN_COOLER_GET_CONTROL, CMD_FAN_COOLER_SET_CONTROL, SIZE_595_FAN_COOLER_CONTROL,
+    };
+
+    match cmd {
+        CMD_FAN_COOLER_GET_CONTROL | CMD_FAN_COOLER_SET_CONTROL => {
+            Some(SIZE_595_FAN_COOLER_CONTROL as u32)
+        }
         _ => None,
     }
 }

@@ -7,6 +7,10 @@
 //! causes `NV_ERR_INVALID_ARGUMENT` (`0x1f`) because R580 GSP-RM checks `paramsSize`
 //! against its own 580 struct sizes.
 //!
+//! R620 power-limit and manual/default fan-speed changes on R580 GSP-RM require
+//! `ga10x_gsp=1`. With `ga10x_gsp=0 gsp_abi=580`, the staged transport returns
+//! `NV_ERR_NOT_SUPPORTED` for both resized setters before publishing an RPC.
+//!
 //! Every struct layout below is derived from the MIT-licensed `open-gpu-kernel-modules`
 //! SDK headers at tags `580.178.04` and `620.73.04` (`[A]`), except `0x2081_0108` which
 //! only translates the all-zero unlicensed/bare-metal payload verified against both
@@ -1072,7 +1076,9 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
                 && v580_out.len() == SIZE_580_FAN_COOLER_CONTROL =>
         {
             let mask = rd32(r620_in, 0x0c);
-            if cmd == CMD_FAN_COOLER_SET_CONTROL && (mask >> FAN_COOLER_COUNT) != 0 {
+            let group_mask = rd32(r620_in, 0x04);
+            let active = mask | group_mask;
+            if cmd == CMD_FAN_COOLER_SET_CONTROL && (active >> FAN_COOLER_COUNT) != 0 {
                 return Err(status::INVALID_ARGUMENT.0);
             }
             wr32(v580_out, 0x08, mask);
@@ -1083,13 +1089,14 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
             // R595/R620 `SET_CONTROL` (`0x2080_c531`, 980 B -> 912 B): narrow the 20-byte
             // BOARDOBJGRP_E32 + `bDefault` header to 16 bytes and each active cooler record
             // from 60 B (`type=3`, +4 B pad, 52 B body) to 56 B (`type=2`, 52 B body).
-            if mask != 0 {
+            // Preserve both selections and populate every record named by either.
+            if active != 0 {
                 v580_out[0x00] = 0xff;
             }
-            copy(&mut v580_out[0x04..0x08], &r620_in[0x04..0x08]);
+            wr32(v580_out, 0x04, group_mask);
             let mut i = 0usize;
             while i < FAN_COOLER_COUNT {
-                if mask & (1 << i) != 0 {
+                if active & (1 << i) != 0 {
                     let s = 0x10 + i * FAN_COOLER_CONTROL_ENTRY_580;
                     let d = 0x14 + i * FAN_COOLER_CONTROL_ENTRY_595;
                     if rd32(r620_in, d) != FAN_COOLER_TYPE_595 {
@@ -2519,12 +2526,23 @@ mod tests {
         assert_eq!(rd32(&set_out, 0x14 + 0x14), 0xa666);
 
         // High cooler bits (>= 16) -> INVALID_ARGUMENT; unknown cooler type -> NOT_SUPPORTED.
-        let mut bad_mask = vec![0u8; SIZE_595_FAN_COOLER_CONTROL];
-        wr32(&mut bad_mask, 0x0c, 1 << 16);
-        assert_eq!(
-            encode_single_req(CMD_FAN_COOLER_SET_CONTROL, &bad_mask, &mut set_580),
-            Err(status::INVALID_ARGUMENT.0)
-        );
+        for (group, selected) in [(1, 0), (0, 1)] {
+            wr32(&mut set_req, 0x04, group);
+            wr32(&mut set_req, 0x0c, selected);
+            encode_single_req(CMD_FAN_COOLER_SET_CONTROL, &set_req, &mut set_580).unwrap();
+            assert_eq!(rd32(&set_580, 0x04), group);
+            assert_eq!(rd32(&set_580, 0x08), selected);
+            assert_eq!(rd32(&set_580, 0x10), FAN_COOLER_TYPE_580);
+            assert_eq!(rd32(&set_580, 0x20), 0xa666);
+        }
+        for offset in [0x04, 0x0c] {
+            let mut bad_mask = stock.clone();
+            wr32(&mut bad_mask, offset, 1 << 16);
+            assert_eq!(
+                encode_single_req(CMD_FAN_COOLER_SET_CONTROL, &bad_mask, &mut set_580),
+                Err(status::INVALID_ARGUMENT.0)
+            );
+        }
         let mut bad_type = stock.clone();
         wr32(&mut bad_type, 0x14, 1);
         assert_eq!(

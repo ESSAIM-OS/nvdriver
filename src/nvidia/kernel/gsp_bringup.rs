@@ -1478,13 +1478,13 @@ impl GspRpcEngine {
         cmd: u32,
         params: &mut [u8],
     ) -> Result<NvStatus, (NvStatus, bool)> {
-        // This transport forwards the original layout without R620 translation.
-    if gsp_abi() == GspAbiVersion::R580
-        && nv_rs_core::rmapi::r620_translate::resized_setter(cmd, params.len())
-    {
-        return Err((nv_rs_core::rmapi::status::NOT_SUPPORTED, false));
-    }
-    let total = put_rm_control(tx_buf, rx_buf.len(), client, object, cmd, params).map_err(|st| (st, false))?;
+        // Only ga10x_gsp=1 translates resized setters and accepts header-only replies.
+        if gsp_abi() == GspAbiVersion::R580
+            && nv_rs_core::rmapi::r620_translate::resized_setter(cmd, params.len())
+        {
+            return Err((nv_rs_core::rmapi::status::NOT_SUPPORTED, false));
+        }
+        let total = put_rm_control(tx_buf, rx_buf.len(), client, object, cmd, params).map_err(|st| (st, false))?;
         let (st, rx_len) = self.rpc_call_with_abi_staged(
             host,
             cmdq,
