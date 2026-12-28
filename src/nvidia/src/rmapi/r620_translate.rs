@@ -849,6 +849,24 @@ const fn skyline_entry(len: usize) -> Option<usize> {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn resized_control_header_only_reply() {
+    for cmd in [CMD_FAN_COOLER_SET_CONTROL, CMD_PMGR_PWR_POLICY_SET_CONTROL] {
+        assert_eq!(route_resized_reply(cmd, Ok((0, None))), Some(Ok(None)));
+        assert_eq!(
+            route_resized_reply(cmd, Ok((status::INVALID_ARGUMENT.0, None))),
+            Some(Err(status::INVALID_ARGUMENT.0))
+        );
+    }
+    for cmd in [CMD_FAN_COOLER_GET_CONTROL, CMD_PMGR_PWR_POLICY_GET_CONTROL] {
+        assert_eq!(
+            route_resized_reply(cmd, Ok((0, None))),
+            Some(Err(status::NOT_SUPPORTED.0))
+        );
+    }
+}
+
 #[inline(never)]
 fn all_zero(buf: &[u8]) -> bool {
     for &b in buf {
@@ -857,6 +875,26 @@ fn all_zero(buf: &[u8]) -> bool {
         }
     }
     true
+}
+
+fn r620_policy_index(mask: u32) -> Result<usize, u32> {
+    match mask {
+        0x1 => Ok(0),
+        0x4 => Ok(2),
+        _ => Err(status::NOT_SUPPORTED.0),
+    }
+}
+
+/// A successful setter can return only the RM header. Preserve the caller's
+/// parameters in that case, and require a body for reads.
+pub fn route_resized_reply(
+    cmd: u32,
+    reply: Result<(u32, Option<&[u8]>), (i32, bool)>,
+) -> Option<Result<Option<&[u8]>, u32>> {
+    let optional = matches!(cmd, CMD_FAN_COOLER_SET_CONTROL | CMD_PMGR_PWR_POLICY_SET_CONTROL);
+    crate::gpu::ga10x_gsp::route_control_reply(
+        reply.map(|(st, body)| (st, (optional || body.is_some()).then_some(body))),
+    )
 }
 
 /// Encodes a single-RPC R620 request into an R580 request buffer (already zeroed or will
@@ -1067,10 +1105,7 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
             // (GPU power limit, policy 2). Reject other masks instead of returning an
             // incomplete successful reply. `policyRelMask` sits at `+0x3114` (`0x14 + 64*0xc4`)
             // vs `+0xf94` (`0x14 + 32*0x7c`) in R580.
-            let mask = rd32(r620_in, 0x10);
-            if mask != 1 && mask != 1 << 2 {
-                return Err(status::NOT_SUPPORTED.0);
-            }
+            r620_policy_index(rd32(r620_in, 0x10))?;
             copy(&mut v580_out[..0x14], &r620_in[..0x14]);
             copy(&mut v580_out[0xf94..0xf98], &r620_in[0x3114..0x3118]);
             Ok(())
@@ -1082,12 +1117,7 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
             // R620 `SET_CONTROL` (`0x2080_e61b`, 13,876 B -> 4,432 B): narrow the selected
             // policy entry (`0xc4` B -> `0x7c` B from `+0x14`) and `policyRelMask` + 32 rel
             // records (`+0x3114` -> `+0xf94`) for the observed NVML selections (`0x1`, `0x4`).
-            let mask = rd32(r620_in, 0x10);
-            let idx = match mask {
-                0x1 => 0usize,
-                0x4 => 2usize,
-                _ => return Err(status::NOT_SUPPORTED.0),
-            };
+            let idx = r620_policy_index(rd32(r620_in, 0x10))?;
             copy(&mut v580_out[..0x14], &r620_in[..0x14]);
             copy(
                 &mut v580_out[0x14 + idx * 0x7c..][..0x7c],
@@ -1720,8 +1750,7 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
             // `0x4` -> policy 2 at `+0x19c`, with `limitCurr` at `+0x18` / `+0x1a0`) preserves
             // `bSuper.type` and control state across NVML's `GET_CONTROL` -> `SET_CONTROL`
             // (`nvidia-smi -pl`) read-modify-write cycle.
-            let mask = rd32(v580_in, 0x10);
-            let idx = if mask == 0x1 { 0usize } else { 2usize };
+            let idx = r620_policy_index(rd32(v580_in, 0x10))?;
             zero(r620_out);
             copy(&mut r620_out[..0x14], &v580_in[..0x14]);
             copy(
@@ -4356,8 +4385,16 @@ mod tests {
                 .unwrap();
             assert_eq!(rd32(&r620_reply, 0x14 + idx * 0xc4 + 0x04), new_mw);
         }
-        for mask in [0u32, 2, 8, 0x10] {
+        for mask in [0u32, 2, 5, 8, 0x10] {
             let mut bad_set = vec![0u8; SIZE_620_PMGR_PWR_POLICY_GET_CONTROL];
+            let mut reply = vec![0u8; SIZE_580_PMGR_PWR_POLICY_GET_CONTROL];
+            wr32(&mut reply, 0x10, mask);
+            for cmd in [CMD_PMGR_PWR_POLICY_GET_CONTROL, CMD_PMGR_PWR_POLICY_SET_CONTROL] {
+                assert_eq!(
+                    decode_single_reply(cmd, &reply, &mut bad_set),
+                    Err(status::NOT_SUPPORTED.0)
+                );
+            }
             wr32(&mut bad_set, 0x10, mask);
             let mut v580_set = vec![0u8; SIZE_580_PMGR_PWR_POLICY_GET_CONTROL];
             assert_eq!(

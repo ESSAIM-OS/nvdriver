@@ -11545,6 +11545,22 @@ fn r610_resized_controls_are_refused_on_the_native_gv100_path() {
             cmd,
             size as u32
         ));
+        if matches!(cmd, 0x2080_c531 | 0x2080_e61b) {
+            let request = crate::rmapi::server::Control {
+                client,
+                object: subdev,
+                cmd,
+                flags: 0,
+                params_size: size as u32,
+                pointer_nonnull: true,
+            };
+            let object = node.server.object(client, subdev).unwrap();
+            assert_eq!(
+                node.server.control_admission(&who, &request, object, false).err(),
+                Some(status::NOT_SUPPORTED),
+                "size {size} of {cmd:#x} must fail before native dispatch"
+            );
+        }
         let mut params = std::vec![0xffu8; size];
         assert_eq!(
             run_ctrl(&mut node, subdev, cmd, &mut params),

@@ -3385,7 +3385,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// property the last of them reads, [`SystemView::test_only_code`]). `Err(status)` to answer with.
     /// [`Self::control_with_version`] runs it after the parameter checks that come first; [`Self::control_refusal`]
     /// alone, before any copy.
-    fn control_admission(
+    pub(super) fn control_admission(
         &self,
         caller: &Caller,
         request: &Control,
