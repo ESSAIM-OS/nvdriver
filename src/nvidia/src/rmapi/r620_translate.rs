@@ -852,8 +852,22 @@ const fn skyline_entry(len: usize) -> Option<usize> {
 #[cfg(test)]
 #[test]
 fn resized_control_header_only_reply() {
-    for cmd in [CMD_FAN_COOLER_SET_CONTROL, CMD_PMGR_PWR_POLICY_SET_CONTROL] {
-        assert_eq!(route_resized_reply(cmd, Ok((0, None))), Some(Ok(None)));
+    for (cmd, size) in [
+        (CMD_FAN_COOLER_SET_CONTROL, SIZE_595_FAN_COOLER_CONTROL),
+        (CMD_PMGR_PWR_POLICY_SET_CONTROL, SIZE_620_PMGR_PWR_POLICY_GET_CONTROL),
+    ] {
+        let h = crate::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+        let reply = [0u8; crate::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES + 1];
+        let len = target_580_size(cmd, size).unwrap();
+        assert!(resized_setter(cmd, size));
+        assert!(!resized_setter(cmd, len));
+        let header = scratch_control_body(cmd, 0, len, &reply[..h]);
+        assert_eq!(route_resized_reply(cmd, Ok((0, header))), Some(Ok(None)));
+        let partial = scratch_control_body(cmd, 0, len, &reply);
+        assert_eq!(
+            route_resized_reply(cmd, Ok((0, partial))),
+            Some(Err(status::NOT_SUPPORTED.0))
+        );
         assert_eq!(
             route_resized_reply(cmd, Ok((status::INVALID_ARGUMENT.0, None))),
             Some(Err(status::INVALID_ARGUMENT.0))
@@ -885,16 +899,36 @@ fn r620_policy_index(mask: u32) -> Result<usize, u32> {
     }
 }
 
-/// A successful setter can return only the RM header. Preserve the caller's
-/// parameters in that case, and require a body for reads.
+fn is_control_setter(cmd: u32) -> bool {
+    matches!(cmd, CMD_FAN_COOLER_SET_CONTROL | CMD_PMGR_PWR_POLICY_SET_CONTROL)
+}
+
+pub fn resized_setter(cmd: u32, len: usize) -> bool {
+    is_control_setter(cmd) && target_580_size(cmd, len).is_some()
+}
+
+/// Preserve an exact header-only setter reply as an empty slice. A short
+/// parameter block remains missing, as for other scratch controls.
+pub fn scratch_control_body(cmd: u32, st: u32, len: usize, reply: &[u8]) -> Option<&[u8]> {
+    let h = crate::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+    if st != 0 || len == 0 {
+        return None;
+    }
+    let body = reply.get(h..)?;
+    if body.is_empty() && is_control_setter(cmd) {
+        return Some(body);
+    }
+    body.get(..len)
+}
+
+/// Preserve the caller's parameters for a header-only setter reply.
 pub fn route_resized_reply(
     cmd: u32,
     reply: Result<(u32, Option<&[u8]>), (i32, bool)>,
 ) -> Option<Result<Option<&[u8]>, u32>> {
-    let optional = matches!(cmd, CMD_FAN_COOLER_SET_CONTROL | CMD_PMGR_PWR_POLICY_SET_CONTROL);
-    crate::gpu::ga10x_gsp::route_control_reply(
-        reply.map(|(st, body)| (st, (optional || body.is_some()).then_some(body))),
-    )
+    crate::gpu::ga10x_gsp::route_control_reply(reply).map(|result| {
+        result.map(|body| (!body.is_empty() || !is_control_setter(cmd)).then_some(body))
+    })
 }
 
 /// Encodes a single-RPC R620 request into an R580 request buffer (already zeroed or will
@@ -1033,32 +1067,26 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
             // Output-only control.
             Ok(())
         }
-        CMD_FAN_COOLER_GET_CONTROL
+        CMD_FAN_COOLER_GET_CONTROL | CMD_FAN_COOLER_SET_CONTROL
             if r620_in.len() == SIZE_595_FAN_COOLER_CONTROL
                 && v580_out.len() == SIZE_580_FAN_COOLER_CONTROL =>
         {
-            // The mask of the wanted coolers (+0x0c -> +0x08) and `bDefault` (+0x10 -> +0x0c).
-            wr32(v580_out, 0x08, rd32(r620_in, 0x0c));
+            let mask = rd32(r620_in, 0x0c);
+            if cmd == CMD_FAN_COOLER_SET_CONTROL && (mask >> FAN_COOLER_COUNT) != 0 {
+                return Err(status::INVALID_ARGUMENT.0);
+            }
+            wr32(v580_out, 0x08, mask);
             copy(&mut v580_out[0x0c..0x0d], &r620_in[0x10..0x11]);
-            Ok(())
-        }
-        CMD_FAN_COOLER_SET_CONTROL
-            if r620_in.len() == SIZE_595_FAN_COOLER_CONTROL
-                && v580_out.len() == SIZE_580_FAN_COOLER_CONTROL =>
-        {
+            if cmd == CMD_FAN_COOLER_GET_CONTROL {
+                return Ok(());
+            }
             // R595/R620 `SET_CONTROL` (`0x2080_c531`, 980 B -> 912 B): narrow the 20-byte
             // BOARDOBJGRP_E32 + `bDefault` header to 16 bytes and each active cooler record
             // from 60 B (`type=3`, +4 B pad, 52 B body) to 56 B (`type=2`, 52 B body).
-            let mask = rd32(r620_in, 0x0c);
-            if (mask >> FAN_COOLER_COUNT) != 0 {
-                return Err(status::INVALID_ARGUMENT.0);
-            }
             if mask != 0 {
                 v580_out[0x00] = 0xff;
             }
             copy(&mut v580_out[0x04..0x08], &r620_in[0x04..0x08]);
-            wr32(v580_out, 0x08, mask);
-            copy(&mut v580_out[0x0c..0x0d], &r620_in[0x10..0x11]);
             let mut i = 0usize;
             while i < FAN_COOLER_COUNT {
                 if mask & (1 << i) != 0 {
