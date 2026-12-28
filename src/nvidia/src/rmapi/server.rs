@@ -3468,19 +3468,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     | ctrl_ext4::CMD_CLK_90B0
                     | 0x2080_a0a8
             ) && r595_resized_control(request.cmd) == Some(request.params_size))
-            // The 620 FAN_COOLER_GET/SET_CONTROL, THERMAL_DEVICE_GET_INFO,
+            // The R595 check above covers the shared R620 fan control layouts.
+            // The 620 THERMAL_DEVICE_GET_INFO,
             // THERMAL_CHANNEL_GET_INFO/GET_STATUS, PMGR_PWR_POLICY_GET/SET_CONTROL,
             // 0x2080_a0f1 and NVLINK_GET_NVLINK_CAPS layouts are translated only on the GSP
             // route, like the R610 ones.
             || (matches!(
                 request.cmd,
-                0x2080_8530
-                    | 0x2080_8536
+                0x2080_8536
                     | 0x2080_a0f1
                     | 0x2080_853a
                     | 0x2080_853b
                     | 0x2080_a61a
-                    | 0x2080_c531
                     | 0x2080_e61b
                     | 0x2080_3001
             ) && r620_resized_control(request.cmd) == Some(request.params_size));

@@ -2438,10 +2438,18 @@ mod tests {
         assert_eq!(rd32(&def_580, 0x08), 0x3);
         assert_eq!(def_580[0x0c], 1);
 
+        let mut def_set = stock.clone();
+        def_set[0x10] = 1;
+        let mut def_out = vec![0u8; SIZE_595_FAN_COOLER_CONTROL];
+        let mut set_580 = vec![0u8; SIZE_580_FAN_COOLER_CONTROL];
+        encode_single_req(CMD_FAN_COOLER_SET_CONTROL, &def_set, &mut set_580).unwrap();
+        assert_eq!(set_580[0x0c], 1);
+        decode_single_reply(CMD_FAN_COOLER_SET_CONTROL, &set_580, &mut def_out).unwrap();
+        assert_eq!(def_out[0x10], 1);
+
         let mut set_req = stock.clone();
         set_req[0x14 + 0x10] = 1; // bLevelSimActive = 1
         wr32(&mut set_req, 0x14 + 0x14, 0xa666); // ~65% FXP16.16
-        let mut set_580 = vec![0u8; SIZE_580_FAN_COOLER_CONTROL];
         encode_single_req(CMD_FAN_COOLER_SET_CONTROL, &set_req, &mut set_580).unwrap();
         assert_eq!(set_580[0x00], 0xff);
         assert_eq!(rd32(&set_580, 0x08), 1);
