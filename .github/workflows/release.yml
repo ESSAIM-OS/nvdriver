@@ -67,4 +67,4 @@ jobs:
           flags=()
           [[ "$GITHUB_REF_NAME" != *-rc* ]] || flags+=(--prerelease)
           gh release create "$GITHUB_REF_NAME" dist/* --verify-tag \
-            --generate-notes --title "$GITHUB_REF_NAME" "${flags[@]}"
+            --notes "Full changelog: https://github.com/$GITHUB_REPOSITORY/compare/v0.4.0...$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" "${flags[@]}"
