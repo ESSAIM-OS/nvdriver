@@ -5699,8 +5699,9 @@ fn forward_r620_resized_gsp(
     let gsp_status = r.map(|(st, _)| st).ok();
     let mut r620_pwr_rails = None;
     let mut r620_therm_map = None;
-    let st = match fw::route_control_reply(r) {
-        Some(Ok(v580)) => {
+    let st = match r620::route_resized_reply(cmd, r) {
+        Some(Ok(None)) => 0,
+        Some(Ok(Some(v580))) => {
             if cmd == nv_rs_core::gpu::hwmon_telemetry::CMD_PMGR_PWR_MONITOR_GET_INFO {
                 r620_pwr_rails = pwr_bindings.rediscovered(v580);
             } else if cmd == nv_rs_core::gpu::hwmon_telemetry::CMD_THERMAL_CHANNEL_GET_INFO
