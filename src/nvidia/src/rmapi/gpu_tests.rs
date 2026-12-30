@@ -11895,7 +11895,9 @@ fn r610_resized_controls_are_refused_on_the_native_gv100_path() {
             };
             let object = node.server.object(client, subdev).unwrap();
             assert_eq!(
-                node.server.control_admission(&who, &request, object, false).err(),
+                node.server
+                    .control_admission(&who, &request, object, false)
+                    .err(),
                 Some(status::NOT_SUPPORTED),
                 "size {size} of {cmd:#x} must fail before native dispatch"
             );
