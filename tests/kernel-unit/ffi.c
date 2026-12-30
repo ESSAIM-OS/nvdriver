@@ -23,6 +23,7 @@ int nv_rs_pci_upstream_set_target_gen(void *pci, u32 gen)
         return -EINVAL;
     return 0;
 }
+int nv_rs_pci_retrain_upstream_gen(void *pci, u32 gen) { (void)pci; (void)gen; return 0; }
 bool nv_rs_pci_bdf(void *pci, uint16_t *domain, uint8_t *bus, uint8_t *dev, uint8_t *func)
 {
     (void)pci; *domain = 0; *bus = 0; *dev = 0; *func = 0; return true;

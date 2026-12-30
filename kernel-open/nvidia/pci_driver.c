@@ -176,8 +176,62 @@ static void nv_rs_pci_rmapi_release(void *cookie)
 {
     nv_rs_pci_put(cookie);
 }
-#ifdef CONFIG_PCI_IOV
 static struct pci_driver nv_rs_driver;
+
+static bool nv_rs_is_companion_pci_class(u32 class_code)
+{
+    u32 base_sub = (class_code >> 8) & 0xffffu;
+    return base_sub == PCI_CLASS_MULTIMEDIA_HD_AUDIO ||
+           base_sub == PCI_CLASS_SERIAL_USB ||
+           base_sub == 0x0c80u;
+}
+
+static void nv_rs_pci_companion_pm_apply(struct pci_dev *gpu_pdev, bool enable)
+{
+    unsigned int domain, bus, slot, fn;
+
+    if (!gpu_pdev || !gpu_pdev->bus || PCI_FUNC(gpu_pdev->devfn) != 0)
+        return;
+#if defined(CONFIG_PCIEASPM)
+    if (enable)
+        pci_enable_link_state(gpu_pdev, PCIE_LINK_STATE_L1 | PCIE_LINK_STATE_CLKPM);
+#endif
+    domain = (unsigned int)pci_domain_nr(gpu_pdev->bus);
+    bus = (unsigned int)gpu_pdev->bus->number;
+    slot = (unsigned int)PCI_SLOT(gpu_pdev->devfn);
+    for (fn = 1; fn < 8; fn++) {
+        struct pci_dev *sib = pci_get_domain_bus_and_slot((int)domain, bus,
+                                                          PCI_DEVFN(slot, fn));
+        if (!sib)
+            continue;
+        if (sib->vendor == PCI_VENDOR_ID_NVIDIA &&
+            nv_rs_is_companion_pci_class(sib->class) &&
+            device_trylock(&sib->dev)) {
+            if (!sib->driver) {
+                pci_set_power_state(sib, enable ? PCI_D3hot : PCI_D0);
+            } else if (enable) {
+#ifdef CONFIG_PM
+                pm_runtime_allow(&sib->dev);
+                pm_request_idle(&sib->dev);
+#endif
+            }
+            device_unlock(&sib->dev);
+        }
+        pci_dev_put(sib);
+    }
+}
+
+void nv_rs_pci_sync_companion_pm(bool enable)
+{
+    struct pci_dev *pdev = NULL;
+
+    while ((pdev = pci_get_device(PCI_VENDOR_ID_NVIDIA, PCI_ANY_ID, pdev)) != NULL) {
+        if (READ_ONCE(pdev->driver) == &nv_rs_driver && PCI_FUNC(pdev->devfn) == 0)
+            nv_rs_pci_companion_pm_apply(pdev, enable);
+    }
+}
+
+#ifdef CONFIG_PCI_IOV
 static struct workqueue_struct *nv_rs_sriov_wq;
 static DEFINE_MUTEX(nv_rs_sriov_guard_lock);
 static LIST_HEAD(nv_rs_sriov_disabling_list);
@@ -344,6 +398,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
                  rtd3_delay_ms);
     }
 #endif
+    if (nv_rs_mining_mode())
+        nv_rs_pci_companion_pm_apply(pdev, true);
     return 0;
 fail_lease:
     nv_rs_pci_mark_removed(lease);
@@ -505,6 +561,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
     nv_rs_dmabuf_block_pdev_reason(pdev, NV_RS_DMABUF_BLOCK_ALL, false);
     nv_rs_dmabuf_unregister_block_pdev(pdev);
     (void)nv_rs_gpu_owner_take_modeset_resume_pending(owner);
+    nv_rs_pci_companion_pm_apply(pdev, false);
     nv_rs_gpu_owner_remove(owner);
     nv_rs_open_trace("remove-exit");
 }

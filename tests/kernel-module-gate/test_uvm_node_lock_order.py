@@ -2035,6 +2035,7 @@ typedef struct { unsigned long pgprot; } pgprot_t;
 #define NV_RS_UVM_VMA_SEMAPHORE 0u
 #define NV_RS_UVM_VMA_EAGER     2u
 #define pr_info(...) do { } while (0)
+#define pr_debug(...) do { } while (0)
 
 struct page { int dummy; };
 struct address_space_operations { int dummy; };

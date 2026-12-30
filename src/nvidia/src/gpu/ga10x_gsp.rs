@@ -10130,7 +10130,13 @@ mod tests {
                 "pm_runtime_mark_last_busy(",
                 1,
             ),
-            ("kernel-open/nvidia/pci_driver.c", "pm_runtime_allow(", 1),
+            (
+                // One on the GPU behind `nv_rs_rtd3_active()`; the other only ever targets the
+                // HD audio / USB-C sibling functions (nv_rs_pci_companion_pm_apply, functions 1..=7).
+                "kernel-open/nvidia/pci_driver.c",
+                "pm_runtime_allow(",
+                2,
+            ),
             (
                 "kernel-open/nvidia/pci_driver.c",
                 "pm_runtime_put_autosuspend(",

@@ -20756,6 +20756,35 @@ pub unsafe extern "C" fn nv_rs_gpu_nice_set_policy(
     }
 }
 
+/// Updates the dedicated GPU mining compute scheduler flag (`!= 0` enables WFI + 16 ms HIGH TSGs).
+///
+/// # Safety
+/// `node` was initialized; caller holds `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_nice_set_mining_mode(
+    node: *mut Node,
+    mining_mode: i32,
+    drain: bool,
+) -> i32 {
+    unsafe {
+        if !valid(node) {
+            return EINVAL;
+        }
+        let mut cfg = (&*node).gpu_nice.config();
+        if mining_mode >= 0 {
+            cfg.mining_mode = mining_mode != 0;
+        }
+        (&mut *node).gpu_nice.set_config(cfg);
+        #[cfg(not(nv_rs_edu_guest))]
+        if drain {
+            drain_gpu_nice_sync(node);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = drain;
+        0
+    }
+}
+
 /// Reads global GPU nice policy knobs and active PID/TSG counts.
 ///
 /// # Safety

@@ -85,6 +85,9 @@
 #include "nv_rs_vm_flags.h"
 #include "nv_rs_wq.h"
 #include "pci_adapter.h"
+#ifndef NV_RS_PCI_TEST_EDU
+#include "pci_driver.h"
+#endif
 #include "procfs_params.h"
 #include "registry_adapter.h"
 #include "rmapi_node.h"
@@ -273,6 +276,7 @@ struct nv_rs_gpu_nice_row {
 };
 extern int nv_rs_gpu_nice_set_policy(void *node, int auto_nice, int desktop_boost,
                                      int preempt_policy, bool drain);
+extern int nv_rs_gpu_nice_set_mining_mode(void *node, int mining_mode, bool drain);
 extern void nv_rs_gpu_nice_get_policy(void *node, u32 *auto_out, u32 *desktop_out, u32 *preempt_out,
                                       u32 *pids_out, u32 *tsgs_out);
 extern void nv_rs_gpu_nice_refresh_fallbacks(void *node);
@@ -605,11 +609,24 @@ static void nv_rs_channel_sample_work_fn(struct work_struct *work)
 
 static int gpu_nice_auto = 1;
 static int gpu_desktop_boost = 1;
+#ifdef NV_RS_PCI_TEST_EDU
+static int mining_mode = 0;
+#else
+static int mining_mode = 1;
+#endif
+
+bool nv_rs_mining_mode(void)
+{
+    return READ_ONCE(mining_mode) != 0;
+}
 
 static void nv_rs_gpu_nice_apply_params_locked(bool drain)
 {
     if (!nv_rs_rmapi_state)
         return;
+    (void)nv_rs_gpu_nice_set_mining_mode(nv_rs_rmapi_state,
+                                         READ_ONCE(mining_mode) ? 1 : 0,
+                                         false);
     (void)nv_rs_gpu_nice_set_policy(nv_rs_rmapi_state,
                                     READ_ONCE(gpu_nice_auto) ? 1 : 0,
                                     READ_ONCE(gpu_desktop_boost) ? 1 : 0,
@@ -621,7 +638,7 @@ static void nv_rs_gpu_nice_schedule_if_active(bool has_tracked)
 {
     unsigned long flags;
 
-    if (!has_tracked)
+    if (!has_tracked || READ_ONCE(mining_mode) != 0)
         return;
     spin_lock_irqsave(&nv_rs_gpu_nice_sched_lock, flags);
     if (!atomic_read(&nv_rs_gpu_nice_stopping))
@@ -667,6 +684,47 @@ MODULE_PARM_DESC(gpu_nice_auto,
 module_param_cb(gpu_desktop_boost, &nv_rs_gpu_nice_param_ops, &gpu_desktop_boost, 0644);
 MODULE_PARM_DESC(gpu_desktop_boost,
                  "Protect interactive desktop/compositor GPU workloads with HIGH interleave (1=on, 0=off)");
+
+static int nv_rs_mining_mode_param_set(const char *val, const struct kernel_param *kp)
+{
+    int v = 0;
+    int rc = kstrtoint(val, 0, &v);
+
+    if (rc)
+        return rc;
+    if (v != 0 && v != 1)
+        return -EINVAL;
+    if (nv_rs_rmapi_state && !atomic_read(&nv_rs_gpu_nice_stopping)) {
+        bool has_tracked = false;
+        if (nv_rs_rmapi_lock_acquire_interruptible())
+            return -ERESTARTSYS;
+        WRITE_ONCE(*(int *)kp->arg, v);
+        if (nv_rs_rmapi_state && !atomic_read(&nv_rs_gpu_nice_stopping)) {
+            nv_rs_gpu_nice_apply_params_locked(true);
+            has_tracked = nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
+        }
+        mutex_unlock(&nv_rs_rmapi_lock);
+        if (v != 0)
+            cancel_delayed_work(&nv_rs_gpu_nice_work);
+        else
+            nv_rs_gpu_nice_schedule_if_active(has_tracked);
+    } else {
+        WRITE_ONCE(*(int *)kp->arg, v);
+    }
+#ifndef NV_RS_PCI_TEST_EDU
+    nv_rs_pci_sync_companion_pm(v != 0);
+#endif
+    return 0;
+}
+
+static const struct kernel_param_ops nv_rs_mining_mode_param_ops = {
+    .set = nv_rs_mining_mode_param_set,
+    .get = param_get_int,
+};
+
+module_param_cb(mining_mode, &nv_rs_mining_mode_param_ops, &mining_mode, 0644);
+MODULE_PARM_DESC(mining_mode,
+                 "Dedicated GPU mining compute scheduler: WFI preemption, 16 ms HIGH TSG timeslices, 250 ms poller bypass, and companion PCI audio/USB-C D3hot power-gating (1=on default, 0=desktop scheduler)");
 
 /* Caller holds rcu_read_lock(). Returns a live thread in `leader`'s thread group,
  * or NULL when the entire thread group has exited (including unreaped zombies). */
@@ -18272,6 +18330,9 @@ int nv_rs_rmapi_node_init(void)
         atomic_set(&nv_rs_gpu_nice_stopping, 0);
         spin_unlock_irqrestore(&nv_rs_gpu_nice_sched_lock, flags);
     }
+    (void)nv_rs_gpu_nice_set_mining_mode(state,
+                                         mining_mode ? 1 : 0,
+                                         false);
     (void)nv_rs_gpu_nice_set_policy(state,
                                     gpu_nice_auto ? 1 : 0,
                                     gpu_desktop_boost ? 1 : 0,

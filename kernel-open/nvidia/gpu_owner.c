@@ -669,13 +669,45 @@ void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c)
     pr_info("nvidia_rs: GV100 PMU power gpu=0x%08x stage=%u a=0x%x b=0x%x c=0x%x\n",
             gpu_id, stage, a, b, c);
 }
+static void nv_rs_gsp_clk_override_bump(void);
 static unsigned int force_pcie_gen = 0;
-module_param(force_pcie_gen, uint, 0644);
-MODULE_PARM_DESC(force_pcie_gen, "Opt-in PCIe link-speed override (0=untouched default, 2=Gen2 5GT/s, 3=Gen3 8GT/s, 4=Gen4 16GT/s for CMP/P10x/legacy hosts, #168)");
+static int force_pcie_gen_set(const char *val, const struct kernel_param *kp)
+{
+    unsigned int parsed = 0;
+    int ret = kstrtouint(val, 0, &parsed);
+    if (ret != 0)
+        return ret;
+    if (parsed > 5)
+        return -EINVAL;
+    WRITE_ONCE(*(unsigned int *)kp->arg, parsed);
+    nv_rs_gsp_clk_override_bump();
+    return 0;
+}
+static const struct kernel_param_ops force_pcie_gen_ops = {
+    .set = force_pcie_gen_set,
+    .get = param_get_uint,
+};
+module_param_cb(force_pcie_gen, &force_pcie_gen_ops, &force_pcie_gen, 0644);
+MODULE_PARM_DESC(force_pcie_gen, "Opt-in live PCIe link-speed target (0=native max default, 1=Gen1 2.5GT/s, 2=Gen2 5GT/s, 3=Gen3 8GT/s, 4=Gen4 16GT/s, 5=Gen5 32GT/s; runtime-writable via sysfs)");
 u32 nv_rs_force_pcie_gen(void) { return READ_ONCE(force_pcie_gen); }
 static char force_pcie_gen_map[256] = "";
-module_param_string(force_pcie_gen_map, force_pcie_gen_map, sizeof(force_pcie_gen_map), 0644);
-MODULE_PARM_DESC(force_pcie_gen_map, "Optional per-PCI-BDF PCIe link-speed overrides, e.g. '0000:01:00.0=2,02:00.0=3' (0 disables on that BDF, #168)");
+static int force_pcie_gen_map_set(const char *val, const struct kernel_param *kp)
+{
+    int ret = param_set_copystring(val, kp);
+    if (ret == 0)
+        nv_rs_gsp_clk_override_bump();
+    return ret;
+}
+static const struct kernel_param_ops force_pcie_gen_map_ops = {
+    .set = force_pcie_gen_map_set,
+    .get = param_get_string,
+};
+static struct kparam_string force_pcie_gen_map_kps = {
+    .maxlen = sizeof(force_pcie_gen_map),
+    .string = force_pcie_gen_map,
+};
+module_param_cb(force_pcie_gen_map, &force_pcie_gen_map_ops, &force_pcie_gen_map_kps, 0644);
+MODULE_PARM_DESC(force_pcie_gen_map, "Optional per-PCI-BDF live PCIe link-speed overrides, e.g. '0000:01:00.0=1,0d:00.0=1' (0 restores native max on that BDF)");
 size_t nv_rs_force_pcie_gen_map_copy(u8 *out, size_t cap)
 {
     size_t n, i;
@@ -747,13 +779,77 @@ int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen)
     lnkctl2 = (u16)((lnkctl2 & ~PCI_EXP_LNKCTL2_TLS) | (target_gen & PCI_EXP_LNKCTL2_TLS));
     return pcie_capability_write_word(bridge, PCI_EXP_LNKCTL2, lnkctl2);
 }
+int nv_rs_pci_retrain_upstream_gen(struct nv_rs_pci *pci, u32 req_gen)
+{
+    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
+    struct pci_dev *pdev, *bridge;
+    u32 br_cap = 0, dev_cap = 0, br_max, dev_max, hw_max, target;
+    u16 br_ctl2 = 0, dev_ctl2 = 0, lnkctl = 0, lnksta = 0;
+    int rc, i;
+
+    if (!device || req_gen > 5)
+        return -EINVAL;
+    pdev = to_pci_dev(device);
+    bridge = pci_upstream_bridge(pdev);
+    if (!bridge || !pci_is_pcie(bridge) || !pci_is_pcie(pdev))
+        return 0;
+    if (pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &br_cap) != 0)
+        return 0;
+    if (pcie_capability_read_dword(pdev, PCI_EXP_LNKCAP, &dev_cap) != 0)
+        return 0;
+    br_max = br_cap & PCI_EXP_LNKCAP_SLS;
+    dev_max = dev_cap & PCI_EXP_LNKCAP_SLS;
+    if (br_max == 0 || dev_max == 0)
+        return 0;
+    hw_max = br_max < dev_max ? br_max : dev_max;
+    if (hw_max > 5)
+        hw_max = 5;
+    target = (req_gen == 0 || req_gen > hw_max) ? hw_max : req_gen;
+
+    if (pcie_capability_read_word(bridge, PCI_EXP_LNKSTA, &lnksta) == 0 &&
+        (u32)(lnksta & PCI_EXP_LNKSTA_CLS) == target &&
+        pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &br_ctl2) == 0 &&
+        (u32)(br_ctl2 & PCI_EXP_LNKCTL2_TLS) == target)
+        return 0;
+
+    if (pcie_capability_read_word(pdev, PCI_EXP_LNKCTL2, &dev_ctl2) == 0) {
+        dev_ctl2 = (u16)((dev_ctl2 & ~PCI_EXP_LNKCTL2_TLS) | (target & PCI_EXP_LNKCTL2_TLS));
+        pcie_capability_write_word(pdev, PCI_EXP_LNKCTL2, dev_ctl2);
+    }
+    if (pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &br_ctl2) != 0)
+        return 0;
+    br_ctl2 = (u16)((br_ctl2 & ~PCI_EXP_LNKCTL2_TLS) | (target & PCI_EXP_LNKCTL2_TLS));
+    rc = pcie_capability_write_word(bridge, PCI_EXP_LNKCTL2, br_ctl2);
+    if (rc != 0)
+        return rc;
+
+    if (pcie_capability_read_word(bridge, PCI_EXP_LNKCTL, &lnkctl) != 0)
+        return 0;
+    rc = pcie_capability_write_word(bridge, PCI_EXP_LNKCTL, (u16)(lnkctl | PCI_EXP_LNKCTL_RL));
+    if (rc != 0)
+        return rc;
+
+    for (i = 0; i < 500; i++) {
+        if (pcie_capability_read_word(bridge, PCI_EXP_LNKSTA, &lnksta) != 0)
+            break;
+        if ((lnksta & PCI_EXP_LNKSTA_LT) == 0)
+            break;
+        udelay(100);
+    }
+    if (pcie_capability_read_word(bridge, PCI_EXP_LNKSTA, &lnksta) == 0) {
+        dev_info(device, "nvidia_rs: PCIe link speed target Gen%u -> negotiated Gen%u (x%u)\n",
+                 target, (u32)(lnksta & PCI_EXP_LNKSTA_CLS),
+                 (u32)((lnksta & PCI_EXP_LNKSTA_NLW) >> PCI_EXP_LNKSTA_NLW_SHIFT));
+    }
+    return 0;
+}
 static bool idle_pstate = true;
 module_param(idle_pstate, bool, 0644);
 MODULE_PARM_DESC(idle_pstate, "Built-in headless idle P-state power governor (default 1; steps GPC & LOGIC rail to P8 low-power idle after idle_pstate_delay_s and wakes immediately on activity, #169/#397)");
 bool nv_rs_idle_pstate(void) { return READ_ONCE(idle_pstate); }
-static unsigned int idle_pstate_delay_s = 5;
+static unsigned int idle_pstate_delay_s = 2;
 module_param(idle_pstate_delay_s, uint, 0644);
-MODULE_PARM_DESC(idle_pstate_delay_s, "Consecutive idle seconds before idle_pstate steps down clocks (default 5, #169)");
+MODULE_PARM_DESC(idle_pstate_delay_s, "Consecutive idle seconds before idle_pstate steps down clocks (default 2, #169)");
 u32 nv_rs_idle_pstate_delay_s(void) { return READ_ONCE(idle_pstate_delay_s); }
 static unsigned int idle_pstate_gpc_khz = 0;
 module_param(idle_pstate_gpc_khz, uint, 0644);
@@ -896,14 +992,20 @@ MODULE_PARM_DESC(disable_cuda_p2, "Opt-in: ignore CUDA Force-P2 memory downclock
 bool nv_rs_disable_cuda_p2(void) { return disable_cuda_p2; }
 #define NV_RS_GSP_CLK_MAX_MIN_MHZ 210u
 #define NV_RS_GSP_CLK_MAX_MAX_MHZ 5000u
+#define NV_RS_GSP_MEM_MAX_MIN_MHZ 100u
+#define NV_RS_GSP_MEM_MAX_MAX_MHZ 20000u
 #define NV_RS_GSP_CLK_RETRY_MAX 5
 
 static int gpc_clk_offset_mhz;
 static int mem_clk_offset_mhz;
 static unsigned int gpc_clk_max_mhz;
+static unsigned int mem_clk_max_mhz;
+static bool gpc_clk_lock = true;
+static bool mem_clk_lock = true;
 static char gpc_clk_offset_map[256] = "";
 static char mem_clk_offset_map[256] = "";
 static char gpc_clk_max_map[256] = "";
+static char mem_clk_max_map[256] = "";
 static atomic_t gsp_clk_override_gen = ATOMIC_INIT(0);
 static atomic_t gsp_clk_any_override = ATOMIC_INIT(0);
 static atomic_t gsp_clk_exiting = ATOMIC_INIT(0);
@@ -974,9 +1076,13 @@ static void nv_rs_gsp_clk_override_bump(void)
     bool any = gpc_clk_offset_mhz != 0 ||
                mem_clk_offset_mhz != 0 ||
                gpc_clk_max_mhz != 0 ||
+               mem_clk_max_mhz != 0 ||
+               force_pcie_gen != 0 ||
                gpc_clk_offset_map[0] != '\0' ||
                mem_clk_offset_map[0] != '\0' ||
-               gpc_clk_max_map[0] != '\0';
+               gpc_clk_max_map[0] != '\0' ||
+               mem_clk_max_map[0] != '\0' ||
+               force_pcie_gen_map[0] != '\0';
 
     atomic_set(&gsp_clk_any_override, any ? 1 : 0);
     smp_wmb();
@@ -985,6 +1091,19 @@ static void nv_rs_gsp_clk_override_bump(void)
     if (nv_rs_gpu_module_init_committed() && !atomic_read(&gsp_clk_exiting))
         mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &gsp_clk_override_work, 0);
 }
+
+static int gsp_clk_bool_set(const char *val, const struct kernel_param *kp)
+{
+    int ret = param_set_bool(val, kp);
+    if (ret == 0)
+        nv_rs_gsp_clk_override_bump();
+    return ret;
+}
+
+static const struct kernel_param_ops gsp_clk_bool_ops = {
+    .set = gsp_clk_bool_set,
+    .get = param_get_bool,
+};
 
 static int gsp_clk_int_set(const char *val, const struct kernel_param *kp)
 {
@@ -1015,6 +1134,25 @@ static int gsp_clk_max_mhz_set(const char *val, const struct kernel_param *kp)
 
 static const struct kernel_param_ops gsp_clk_max_mhz_ops = {
     .set = gsp_clk_max_mhz_set,
+    .get = param_get_uint,
+};
+
+static int gsp_mem_max_mhz_set(const char *val, const struct kernel_param *kp)
+{
+    unsigned int parsed = 0;
+    int ret = kstrtouint(val, 0, &parsed);
+    if (ret != 0)
+        return ret;
+    if (parsed != 0 &&
+        (parsed < NV_RS_GSP_MEM_MAX_MIN_MHZ || parsed > NV_RS_GSP_MEM_MAX_MAX_MHZ))
+        return -EINVAL;
+    WRITE_ONCE(*(unsigned int *)kp->arg, parsed);
+    nv_rs_gsp_clk_override_bump();
+    return 0;
+}
+
+static const struct kernel_param_ops gsp_mem_max_mhz_ops = {
+    .set = gsp_mem_max_mhz_set,
     .get = param_get_uint,
 };
 
@@ -1148,7 +1286,7 @@ static bool gsp_clk_parse_dec_i32(const char *s, size_t len)
     return mag <= 0x7fffffffu;
 }
 
-static bool gsp_clk_map_valid(const char *val, bool is_signed)
+static bool gsp_clk_map_valid_range(const char *val, bool is_signed, u32 min_mhz, u32 max_mhz)
 {
     const char *p;
     const char *end;
@@ -1199,8 +1337,7 @@ static bool gsp_clk_map_valid(const char *val, bool is_signed)
         } else {
             if (!gsp_clk_parse_dec_u32(v, v_len, &mhz))
                 return false;
-            if (mhz != 0 &&
-                (mhz < NV_RS_GSP_CLK_MAX_MIN_MHZ || mhz > NV_RS_GSP_CLK_MAX_MAX_MHZ))
+            if (mhz != 0 && (mhz < min_mhz || mhz > max_mhz))
                 return false;
         }
         if (comma == end)
@@ -1210,6 +1347,11 @@ static bool gsp_clk_map_valid(const char *val, bool is_signed)
             return false;
     }
     return true;
+}
+
+static bool gsp_clk_map_valid(const char *val, bool is_signed)
+{
+    return gsp_clk_map_valid_range(val, is_signed, NV_RS_GSP_CLK_MAX_MIN_MHZ, NV_RS_GSP_CLK_MAX_MAX_MHZ);
 }
 
 static int gsp_clk_map_set(const char *val, const struct kernel_param *kp)
@@ -1244,6 +1386,18 @@ static const struct kernel_param_ops gsp_clk_max_map_ops = {
     .get = param_get_string,
 };
 
+static int gsp_mem_max_map_set(const char *val, const struct kernel_param *kp)
+{
+    if (!gsp_clk_map_valid_range(val, false, NV_RS_GSP_MEM_MAX_MIN_MHZ, NV_RS_GSP_MEM_MAX_MAX_MHZ))
+        return -EINVAL;
+    return gsp_clk_map_set(val, kp);
+}
+
+static const struct kernel_param_ops gsp_mem_max_map_ops = {
+    .set = gsp_mem_max_map_set,
+    .get = param_get_string,
+};
+
 static struct kparam_string gpc_clk_offset_map_kps = {
     .maxlen = sizeof(gpc_clk_offset_map),
     .string = gpc_clk_offset_map,
@@ -1256,19 +1410,31 @@ static struct kparam_string gpc_clk_max_map_kps = {
     .maxlen = sizeof(gpc_clk_max_map),
     .string = gpc_clk_max_map,
 };
+static struct kparam_string mem_clk_max_map_kps = {
+    .maxlen = sizeof(mem_clk_max_map),
+    .string = mem_clk_max_map,
+};
 
 module_param_cb(gpc_clk_offset_mhz, &gsp_clk_int_ops, &gpc_clk_offset_mhz, 0644);
 MODULE_PARM_DESC(gpc_clk_offset_mhz, "Opt-in GSP-RM GPU core (GPCCLK) VF offset in MHz, clamped to VBIOS bounds (runtime-writable via sysfs; default: 0)");
 module_param_cb(mem_clk_offset_mhz, &gsp_clk_int_ops, &mem_clk_offset_mhz, 0644);
 MODULE_PARM_DESC(mem_clk_offset_mhz, "Opt-in GSP-RM memory (MCLK) effective VF offset in MHz matching NVML nvmlDeviceSetMemClkVfOffset (1000 = +500 MHz real GDDR6), clamped to VBIOS bounds (runtime-writable via sysfs; default: 0)");
 module_param_cb(gpc_clk_max_mhz, &gsp_clk_max_mhz_ops, &gpc_clk_max_mhz, 0644);
-MODULE_PARM_DESC(gpc_clk_max_mhz, "Opt-in GSP-RM GPU core (GPCCLK) frequency ceiling in MHz via 0x2080_e0af (0=unlocked default; 210..5000 MHz, runtime-writable via sysfs)");
+MODULE_PARM_DESC(gpc_clk_max_mhz, "Opt-in GSP-RM GPU core (GPCCLK) frequency lock/ceiling in MHz via 0x2080_e0af (0=unlocked default; 210..5000 MHz, runtime-writable via sysfs)");
+module_param_cb(mem_clk_max_mhz, &gsp_mem_max_mhz_ops, &mem_clk_max_mhz, 0644);
+MODULE_PARM_DESC(mem_clk_max_mhz, "Opt-in GSP-RM DRAM/VRAM (MCLK) frequency lock/ceiling in MHz via 0x2080_e0af, e.g. 810 for low-power GDDR6X/GDDR7 compute/mining on RTX 40xx/50xx (0=unlocked default; 100..20000 MHz, runtime-writable via sysfs)");
+module_param_cb(gpc_clk_lock, &gsp_clk_bool_ops, &gpc_clk_lock, 0644);
+MODULE_PARM_DESC(gpc_clk_lock, "Pin GPCCLK MIN==MAX (0x79+0x76) when gpc_clk_max_mhz/map is active for minimum V/F voltage (default: 1; 0=ceiling-only 0x76)");
+module_param_cb(mem_clk_lock, &gsp_clk_bool_ops, &mem_clk_lock, 0644);
+MODULE_PARM_DESC(mem_clk_lock, "Pin DRAM/MCLK MIN==MAX (0x78+0x75) when mem_clk_max_mhz/map is active matching nvidia-smi -lmc (default: 1; 0=ceiling-only 0x75)");
 module_param_cb(gpc_clk_offset_map, &gsp_clk_offset_map_ops, &gpc_clk_offset_map_kps, 0644);
 MODULE_PARM_DESC(gpc_clk_offset_map, "Optional per-PCI-BDF GSP-RM GPCCLK VF offset overrides in MHz, e.g. '0000:01:00.0=+180,02:00.0=-100' (runtime-writable via sysfs)");
 module_param_cb(mem_clk_offset_map, &gsp_clk_offset_map_ops, &mem_clk_offset_map_kps, 0644);
 MODULE_PARM_DESC(mem_clk_offset_map, "Optional per-PCI-BDF GSP-RM effective MCLK VF offset overrides in MHz, e.g. '0000:01:00.0=500,02:00.0=0' (runtime-writable via sysfs)");
 module_param_cb(gpc_clk_max_map, &gsp_clk_max_map_ops, &gpc_clk_max_map_kps, 0644);
-MODULE_PARM_DESC(gpc_clk_max_map, "Optional per-PCI-BDF GSP-RM GPCCLK frequency ceiling overrides in MHz, e.g. '0000:01:00.0=2550,02:00.0=0' (runtime-writable via sysfs)");
+MODULE_PARM_DESC(gpc_clk_max_map, "Optional per-PCI-BDF GSP-RM GPCCLK frequency lock/ceiling overrides in MHz, e.g. '0000:01:00.0=2700,02:00.0=0' (runtime-writable via sysfs)");
+module_param_cb(mem_clk_max_map, &gsp_mem_max_map_ops, &mem_clk_max_map_kps, 0644);
+MODULE_PARM_DESC(mem_clk_max_map, "Optional per-PCI-BDF GSP-RM DRAM/MCLK frequency lock/ceiling overrides in MHz, e.g. '0000:01:00.0=810,0d:00.0=810' (runtime-writable via sysfs)");
 
 static size_t nv_rs_copy_param_string_locked(const char *src, size_t src_cap, u8 *out, size_t cap)
 {
@@ -1288,6 +1454,9 @@ static size_t nv_rs_copy_param_string_locked(const char *src, size_t src_cap, u8
 int nv_rs_gpc_clk_offset_mhz(void) { return READ_ONCE(gpc_clk_offset_mhz); }
 int nv_rs_mem_clk_offset_mhz(void) { return READ_ONCE(mem_clk_offset_mhz); }
 u32 nv_rs_gpc_clk_max_mhz(void) { return READ_ONCE(gpc_clk_max_mhz); }
+u32 nv_rs_mem_clk_max_mhz(void) { return READ_ONCE(mem_clk_max_mhz); }
+bool nv_rs_gpc_clk_lock(void) { return READ_ONCE(gpc_clk_lock); }
+bool nv_rs_mem_clk_lock(void) { return READ_ONCE(mem_clk_lock); }
 bool nv_rs_gsp_clk_any_override_configured(void)
 {
     return atomic_read(&gsp_clk_any_override) != 0;
@@ -1301,13 +1470,20 @@ void nv_rs_gsp_clk_override_snapshot(struct nv_rs_gsp_clk_snapshot *out)
     out->gpc_offset_mhz = (s32)READ_ONCE(gpc_clk_offset_mhz);
     out->mem_offset_mhz = (s32)READ_ONCE(mem_clk_offset_mhz);
     out->gpc_max_mhz = (u32)READ_ONCE(gpc_clk_max_mhz);
+    out->mem_max_mhz = (u32)READ_ONCE(mem_clk_max_mhz);
+    out->force_pcie_gen = (u32)READ_ONCE(force_pcie_gen);
     out->gpc_map_len = (u16)nv_rs_copy_param_string_locked(
         gpc_clk_offset_map, sizeof(gpc_clk_offset_map), out->gpc_map, sizeof(out->gpc_map));
     out->mem_map_len = (u16)nv_rs_copy_param_string_locked(
         mem_clk_offset_map, sizeof(mem_clk_offset_map), out->mem_map, sizeof(out->mem_map));
     out->max_map_len = (u16)nv_rs_copy_param_string_locked(
         gpc_clk_max_map, sizeof(gpc_clk_max_map), out->max_map, sizeof(out->max_map));
-    out->_pad = 0;
+    out->mem_max_map_len = (u16)nv_rs_copy_param_string_locked(
+        mem_clk_max_map, sizeof(mem_clk_max_map), out->mem_max_map, sizeof(out->mem_max_map));
+    out->pcie_gen_map_len = (u16)nv_rs_copy_param_string_locked(
+        force_pcie_gen_map, sizeof(force_pcie_gen_map), out->pcie_gen_map, sizeof(out->pcie_gen_map));
+    out->gpc_clk_lock = READ_ONCE(gpc_clk_lock) ? 1u : 0u;
+    out->mem_clk_lock = READ_ONCE(mem_clk_lock) ? 1u : 0u;
     kernel_param_unlock(THIS_MODULE);
 }
 void nv_rs_gsp_clk_override_exit(void)

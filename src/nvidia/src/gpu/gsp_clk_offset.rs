@@ -36,6 +36,10 @@ pub const PERF_LOCKED_CLOCKS_RESET_CLIENT_NVML: u32 = 2;
 pub const MIN_GPC_CLK_MAX_MHZ: u32 = 210;
 /// Maximum non-zero GPC frequency ceiling accepted for `gpc_clk_max_mhz` (MHz).
 pub const MAX_GPC_CLK_MAX_MHZ: u32 = 5_000;
+/// Minimum non-zero memory frequency ceiling/lock accepted for `mem_clk_max_mhz` (MHz).
+pub const MIN_MEM_CLK_MAX_MHZ: u32 = 100;
+/// Maximum non-zero memory frequency ceiling/lock accepted for `mem_clk_max_mhz` (MHz).
+pub const MAX_MEM_CLK_MAX_MHZ: u32 = 20_000;
 
 const HEADER_BYTES: usize = 8;
 const MAX_DOMAINS: usize = 32;
@@ -211,6 +215,33 @@ pub const fn clamp_gpc_clk_max_mhz(raw_mhz: u32) -> u32 {
     } else {
         raw_mhz
     }
+}
+
+/// Clamps a requested `mem_clk_max_mhz` ceiling/lock (`0` = unlocked/clear, non-zero clamped to
+/// `[MIN_MEM_CLK_MAX_MHZ, MAX_MEM_CLK_MAX_MHZ]`).
+#[inline]
+pub const fn clamp_mem_clk_max_mhz(raw_mhz: u32) -> u32 {
+    if raw_mhz == 0 {
+        0
+    } else if raw_mhz < MIN_MEM_CLK_MAX_MHZ {
+        MIN_MEM_CLK_MAX_MHZ
+    } else if raw_mhz > MAX_MEM_CLK_MAX_MHZ {
+        MAX_MEM_CLK_MAX_MHZ
+    } else {
+        raw_mhz
+    }
+}
+
+/// Full per-GPU GSP-RM clock, memory-lock, V/F-lock, and PCIe link-speed override targets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PowerOverrideTargets {
+    pub gpc_offset_mhz: i32,
+    pub mem_offset_mhz: i32,
+    pub gpc_max_mhz: u32,
+    pub mem_max_mhz: u32,
+    pub pcie_gen: u32,
+    pub gpc_lock_exact: bool,
+    pub mem_lock_exact: bool,
 }
 
 /// Resolves per-GPU effective clock offset and ceiling targets from global defaults and
@@ -429,6 +460,42 @@ pub fn perf_limits_mentions_gpc_max(params: &[u8]) -> bool {
     perf_limits_gpc_max_action(params) != ExternalCeilingAction::None
 }
 
+/// Classifies whether a `0x2080_e0af` (`PERF_LIMITS_SET_STATUS_V2`) payload touches
+/// `PERF_LIMIT_CLIENT_DRAM_LOCKED_CLOCKS_MAX` (`0x75`) and whether it disables or installs an
+/// active DRAM ceiling/lock (`nvidia-smi -lmc` / `-rmc`).
+#[inline(never)]
+pub fn perf_limits_mem_max_action(params: &[u8]) -> ExternalCeilingAction {
+    if params.len() < 8 {
+        return ExternalCeilingAction::Disable;
+    }
+    let num_limits = match get::u32(params, 0) {
+        Some(n) => usize::try_from(n).unwrap_or(usize::MAX),
+        None => return ExternalCeilingAction::Disable,
+    };
+    if num_limits > 256 {
+        return ExternalCeilingAction::Disable;
+    }
+    let mut action = ExternalCeilingAction::None;
+    let mut i = 0usize;
+    while i < num_limits {
+        let off = 8 + i * nvml_ctrl::PERF_LIMIT_ENTRY_STRIDE;
+        match get::u32(params, off) {
+            Some(id) if id == nvml_ctrl::PERF_LIMIT_CLIENT_DRAM_LOCKED_CLOCKS_MAX => {
+                action = match get::u32(params, off + 4) {
+                    Some(nvml_ctrl::PERF_LIMIT_INPUT_TYPE_DISABLED) | None => {
+                        ExternalCeilingAction::Disable
+                    }
+                    Some(_) => ExternalCeilingAction::SetActive,
+                };
+            }
+            Some(_) => {}
+            None => return ExternalCeilingAction::Disable,
+        }
+        i += 1;
+    }
+    action
+}
+
 /// Returns `true` if a `0x2080_206f` (`PERF_LOCKED_CLOCKS_RESET`) payload targets the NVML
 /// locked-clocks client (`client == 2`).
 #[inline]
@@ -463,6 +530,91 @@ pub fn encode_gpc_clk_max_ceiling(buf: &mut [u8], max_mhz: u32) -> Option<u32> {
     set::u32(buf, 0x0c, nvml_ctrl::PERF_LIMIT_INPUT_TYPE_FREQ);
     set::u32(buf, 0x08 + 0x0c, freq_khz);
     set::u32(buf, 0x08 + 0x10, nvml_ctrl::CLK_DOMAIN_GPC2CLK);
+    Some(freq_khz)
+}
+
+/// Encodes `0x2080_e0af` (`NV2080_CTRL_CMD_PERF_LIMITS_SET_STATUS_V2`, 80,904 B) to apply or
+/// clear GPCCLK locked clocks (`0x79` `CLIENT_LOCKED_CLOCKS_MIN` + `0x76` `CLIENT_LOCKED_CLOCKS_MAX`).
+///
+/// When `lock_exact` is `true` and `max_mhz > 0`, both `MIN` and `MAX` are set to `freq_khz`
+/// (matching `nvidia-smi -lgc X,X`) to pin GSP-RM to the minimum V/F voltage point for `X`.
+/// When `lock_exact` is `false` or `max_mhz == 0`, `MIN` (`0x79`) is explicitly disabled so
+/// toggling `gpc_clk_lock` at runtime cleanly releases any prior floor.
+#[inline(never)]
+pub fn encode_gpc_clk_ceiling_with_mode(
+    buf: &mut [u8],
+    max_mhz: u32,
+    lock_exact: bool,
+) -> Option<u32> {
+    if buf.len() < PERF_LIMITS_SET_STATUS_V2_BYTES {
+        return None;
+    }
+    idx::zero(&mut buf[..PERF_LIMITS_SET_STATUS_V2_BYTES]);
+    set::u32(buf, 0x00, 2);
+    set::u32(buf, 0x04, 0);
+    let e0 = 0x08usize;
+    let e1 = 0x08usize + nvml_ctrl::PERF_LIMIT_ENTRY_STRIDE;
+    set::u32(buf, e0, nvml_ctrl::PERF_LIMIT_CLIENT_LOCKED_CLOCKS_MIN);
+    set::u32(buf, e1, nvml_ctrl::PERF_LIMIT_CLIENT_LOCKED_CLOCKS_MAX);
+    let clamped = clamp_gpc_clk_max_mhz(max_mhz);
+    if clamped == 0 {
+        set::u32(buf, e0 + 0x04, nvml_ctrl::PERF_LIMIT_INPUT_TYPE_DISABLED);
+        set::u32(buf, e1 + 0x04, nvml_ctrl::PERF_LIMIT_INPUT_TYPE_DISABLED);
+        return Some(0);
+    }
+    let freq_khz = clamped.saturating_mul(1_000);
+    if lock_exact {
+        set::u32(buf, e0 + 0x04, nvml_ctrl::PERF_LIMIT_INPUT_TYPE_FREQ);
+        set::u32(buf, e0 + 0x0c, freq_khz);
+        set::u32(buf, e0 + 0x10, nvml_ctrl::CLK_DOMAIN_GPC2CLK);
+    } else {
+        set::u32(buf, e0 + 0x04, nvml_ctrl::PERF_LIMIT_INPUT_TYPE_DISABLED);
+    }
+    set::u32(buf, e1 + 0x04, nvml_ctrl::PERF_LIMIT_INPUT_TYPE_FREQ);
+    set::u32(buf, e1 + 0x0c, freq_khz);
+    set::u32(buf, e1 + 0x10, nvml_ctrl::CLK_DOMAIN_GPC2CLK);
+    Some(freq_khz)
+}
+
+/// Encodes `0x2080_e0af` (`NV2080_CTRL_CMD_PERF_LIMITS_SET_STATUS_V2`, 80,904 B) to apply or
+/// clear DRAM/MCLK locked clocks (`0x78` `CLIENT_DRAM_LOCKED_CLOCKS_MIN` + `0x75`
+/// `CLIENT_DRAM_LOCKED_CLOCKS_MAX` on `CLK_DOMAIN_MCLK = 0x10`, matching `nvidia-smi -lmc` / `-rmc`).
+///
+/// On GDDR6X/GDDR7 GPUs (including all Blackwell `RTX 50xx`), locking `MCLK` to `810 MHz` (or `405 MHz`)
+/// transitions GSP-RM out of full-rate `P0`/`P1` VRAM states into low-power `P5`/`P8` memory rails.
+#[inline(never)]
+pub fn encode_mem_clk_ceiling_with_mode(
+    buf: &mut [u8],
+    max_mhz: u32,
+    lock_exact: bool,
+) -> Option<u32> {
+    if buf.len() < PERF_LIMITS_SET_STATUS_V2_BYTES {
+        return None;
+    }
+    idx::zero(&mut buf[..PERF_LIMITS_SET_STATUS_V2_BYTES]);
+    set::u32(buf, 0x00, 2);
+    set::u32(buf, 0x04, 0);
+    let e0 = 0x08usize;
+    let e1 = 0x08usize + nvml_ctrl::PERF_LIMIT_ENTRY_STRIDE;
+    set::u32(buf, e0, nvml_ctrl::PERF_LIMIT_CLIENT_DRAM_LOCKED_CLOCKS_MIN);
+    set::u32(buf, e1, nvml_ctrl::PERF_LIMIT_CLIENT_DRAM_LOCKED_CLOCKS_MAX);
+    let clamped = clamp_mem_clk_max_mhz(max_mhz);
+    if clamped == 0 {
+        set::u32(buf, e0 + 0x04, nvml_ctrl::PERF_LIMIT_INPUT_TYPE_DISABLED);
+        set::u32(buf, e1 + 0x04, nvml_ctrl::PERF_LIMIT_INPUT_TYPE_DISABLED);
+        return Some(0);
+    }
+    let freq_khz = clamped.saturating_mul(1_000);
+    if lock_exact {
+        set::u32(buf, e0 + 0x04, nvml_ctrl::PERF_LIMIT_INPUT_TYPE_FREQ);
+        set::u32(buf, e0 + 0x0c, freq_khz);
+        set::u32(buf, e0 + 0x10, nvml_ctrl::CLK_DOMAIN_MCLK);
+    } else {
+        set::u32(buf, e0 + 0x04, nvml_ctrl::PERF_LIMIT_INPUT_TYPE_DISABLED);
+    }
+    set::u32(buf, e1 + 0x04, nvml_ctrl::PERF_LIMIT_INPUT_TYPE_FREQ);
+    set::u32(buf, e1 + 0x0c, freq_khz);
+    set::u32(buf, e1 + 0x10, nvml_ctrl::CLK_DOMAIN_MCLK);
     Some(freq_khz)
 }
 
@@ -920,6 +1072,58 @@ mod tests {
         assert_eq!(get::u32(&rst, 0), Some(2));
         assert_eq!(get::u32(&rst, 4), Some(0));
         assert_eq!(get::u32(&rst, 8), Some(0));
+
+        // Exact GPC V/F lock sets both 0x79 (MIN) and 0x76 (MAX); toggling lock_exact=false disables 0x79.
+        assert_eq!(
+            encode_gpc_clk_ceiling_with_mode(&mut buf, 2700, true),
+            Some(2_700_000)
+        );
+        assert_eq!(
+            nvml_ctrl::perf_limits_set_status_v2(&mut locked, &mut buf),
+            status::OK
+        );
+        assert_eq!(locked.min_khz, Some(2_700_000));
+        assert_eq!(locked.max_khz, Some(2_700_000));
+        assert_eq!(
+            encode_gpc_clk_ceiling_with_mode(&mut buf, 2700, false),
+            Some(2_700_000)
+        );
+        assert_eq!(
+            nvml_ctrl::perf_limits_set_status_v2(&mut locked, &mut buf),
+            status::OK
+        );
+        assert_eq!(locked.min_khz, None);
+        assert_eq!(locked.max_khz, Some(2_700_000));
+
+        // DRAM/MCLK ceiling/lock encodes 0x78 (DRAM_MIN) and 0x75 (DRAM_MAX) on CLK_DOMAIN_MCLK (0x10).
+        assert_eq!(
+            encode_mem_clk_ceiling_with_mode(&mut buf, 810, true),
+            Some(810_000)
+        );
+        let e1 = 0x08 + nvml_ctrl::PERF_LIMIT_ENTRY_STRIDE;
+        assert_eq!(get::u32(&buf, 0x08), Some(0x78));
+        assert_eq!(
+            get::u32(&buf, 0x0c),
+            Some(nvml_ctrl::PERF_LIMIT_INPUT_TYPE_FREQ)
+        );
+        assert_eq!(get::u32(&buf, 0x14), Some(810_000));
+        assert_eq!(get::u32(&buf, 0x18), Some(nvml_ctrl::CLK_DOMAIN_MCLK));
+        assert_eq!(get::u32(&buf, e1), Some(0x75));
+        assert_eq!(
+            get::u32(&buf, e1 + 0x04),
+            Some(nvml_ctrl::PERF_LIMIT_INPUT_TYPE_FREQ)
+        );
+        assert_eq!(get::u32(&buf, e1 + 0x0c), Some(810_000));
+        assert_eq!(get::u32(&buf, e1 + 0x10), Some(nvml_ctrl::CLK_DOMAIN_MCLK));
+        assert_eq!(
+            perf_limits_mem_max_action(&buf),
+            ExternalCeilingAction::SetActive
+        );
+        assert_eq!(encode_mem_clk_ceiling_with_mode(&mut buf, 0, true), Some(0));
+        assert_eq!(
+            perf_limits_mem_max_action(&buf),
+            ExternalCeilingAction::Disable
+        );
     }
 
     #[test]

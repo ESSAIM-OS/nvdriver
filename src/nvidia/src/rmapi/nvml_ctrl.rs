@@ -5887,8 +5887,12 @@ pub fn pmgr_pwr_policy_limit_arb_input_set(limit_mw_slot: &mut u32, params: &mut
 pub const PERF_LIMITS_SET_STATUS_V2_SIZE: usize = 80_904;
 const PERF_LIMITS_SET_STATUS_V2_MAX_LIMITS: u32 = 0xff;
 pub const PERF_LIMIT_ENTRY_STRIDE: usize = 0x13c;
+/// `NV2080_CTRL_PERF_LIMIT_CLIENT_DRAM_LOCKED_CLOCKS_MAX` (`nvidia-smi -lmc` / `-rmc`, 580.178.04).
+pub const PERF_LIMIT_CLIENT_DRAM_LOCKED_CLOCKS_MAX: u32 = 0x75;
 /// `NV2080_CTRL_PERF_LIMIT_CLIENT_LOCKED_CLOCKS_MAX` (`nvidia-smi -lgc` / `-rgc`, 580.178.04).
 pub const PERF_LIMIT_CLIENT_LOCKED_CLOCKS_MAX: u32 = 0x76;
+/// `NV2080_CTRL_PERF_LIMIT_CLIENT_DRAM_LOCKED_CLOCKS_MIN` (`nvidia-smi -lmc` / `-rmc`, 580.178.04).
+pub const PERF_LIMIT_CLIENT_DRAM_LOCKED_CLOCKS_MIN: u32 = 0x78;
 /// `NV2080_CTRL_PERF_LIMIT_CLIENT_LOCKED_CLOCKS_MIN` (`nvidia-smi -lgc` / `-rgc`, 580.178.04).
 pub const PERF_LIMIT_CLIENT_LOCKED_CLOCKS_MIN: u32 = 0x79;
 pub const PERF_LIMIT_INPUT_TYPE_DISABLED: u32 = 0;
@@ -5900,6 +5904,8 @@ pub const PERF_LIMIT_INPUT_TYPE_VPSTATE_IDX: u32 = 5;
 pub const PERF_LIMIT_INPUT_TYPE_FREQ_TUPLE: u32 = 6;
 /// `NV2080_CTRL_CLK_DOMAIN_GPC2CLK` bitmask used in `input.data.freq.clkDomain`.
 pub const CLK_DOMAIN_GPC2CLK: u32 = 0x1;
+/// `NV2080_CTRL_CLK_DOMAIN_MCLK` bitmask used in `input.data.freq.clkDomain`.
+pub const CLK_DOMAIN_MCLK: u32 = 0x10;
 
 /// `0x2080e0af` `_nv058436rm` (`NV2080_CTRL_CMD_PERF_LIMITS_SET_STATUS_V2`, 80,904 bytes):
 /// parses `numLimits` (`0..=255`) and `0x13c`-byte limit records derived from 580.178.04

@@ -858,7 +858,10 @@ const fn skyline_entry(len: usize) -> Option<usize> {
 fn resized_control_header_only_reply() {
     for (cmd, size) in [
         (CMD_FAN_COOLER_SET_CONTROL, SIZE_595_FAN_COOLER_CONTROL),
-        (CMD_PMGR_PWR_POLICY_SET_CONTROL, SIZE_620_PMGR_PWR_POLICY_GET_CONTROL),
+        (
+            CMD_PMGR_PWR_POLICY_SET_CONTROL,
+            SIZE_620_PMGR_PWR_POLICY_GET_CONTROL,
+        ),
     ] {
         let h = crate::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
         let reply = [0u8; crate::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES + 1];
@@ -904,7 +907,10 @@ fn r620_policy_index(mask: u32) -> Result<usize, u32> {
 }
 
 fn is_control_setter(cmd: u32) -> bool {
-    matches!(cmd, CMD_FAN_COOLER_SET_CONTROL | CMD_PMGR_PWR_POLICY_SET_CONTROL)
+    matches!(
+        cmd,
+        CMD_FAN_COOLER_SET_CONTROL | CMD_PMGR_PWR_POLICY_SET_CONTROL
+    )
 }
 
 pub fn resized_setter(cmd: u32, len: usize) -> bool {
@@ -4435,7 +4441,10 @@ mod tests {
             let mut bad_set = vec![0u8; SIZE_620_PMGR_PWR_POLICY_GET_CONTROL];
             let mut reply = vec![0u8; SIZE_580_PMGR_PWR_POLICY_GET_CONTROL];
             wr32(&mut reply, 0x10, mask);
-            for cmd in [CMD_PMGR_PWR_POLICY_GET_CONTROL, CMD_PMGR_PWR_POLICY_SET_CONTROL] {
+            for cmd in [
+                CMD_PMGR_PWR_POLICY_GET_CONTROL,
+                CMD_PMGR_PWR_POLICY_SET_CONTROL,
+            ] {
                 assert_eq!(
                     decode_single_reply(cmd, &reply, &mut bad_set),
                     Err(status::NOT_SUPPORTED.0)

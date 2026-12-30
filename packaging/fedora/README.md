@@ -27,7 +27,7 @@ For an upgrade, bump `PACKAGE_VERSION` in `dkms.conf` and `Version` in
 inputs change. Reserve `Release`-only bumps for identical build inputs.
 Reset `Release` to `1%{?dist}` for a new version. For either kind of bump,
 prepend a `%changelog` entry to the spec ending in `Version-Release`
-(for example, `0.4.1-1`, without the distribution suffix).
+(for example, `0.4.2-1`, without the distribution suffix).
 DKMS uses one `/usr/src/nvdriver-<version>` directory per version. Restoring
 the previous kernel modules after a failed build cannot recover overwritten
 sources for the next kernel.
