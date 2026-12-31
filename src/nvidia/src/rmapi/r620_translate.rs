@@ -1690,13 +1690,16 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
         {
             zero(r620_out);
             let mask = rd32(v580_in, 0x08);
+            let group_mask = rd32(v580_in, 0x04);
+            // Widen every record named by either mask, the same set `SET_CONTROL` narrows.
+            let active = mask | group_mask;
             wr32(r620_out, 0, 1);
-            copy(&mut r620_out[0x04..0x08], &v580_in[0x04..0x08]);
+            wr32(r620_out, 0x04, group_mask);
             wr32(r620_out, 0x0c, mask);
             copy(&mut r620_out[0x10..0x11], &v580_in[0x0c..0x0d]);
             let mut i = 0usize;
             while i < FAN_COOLER_COUNT {
-                if mask & (1 << i) != 0 {
+                if active & (1 << i) != 0 {
                     let s = 0x10 + i * FAN_COOLER_CONTROL_ENTRY_580;
                     let d = 0x14 + i * FAN_COOLER_CONTROL_ENTRY_595;
                     // The 595 numbers of the other types are not known.
@@ -2555,6 +2558,41 @@ mod tests {
             encode_single_req(CMD_FAN_COOLER_SET_CONTROL, &bad_type, &mut set_580),
             Err(status::NOT_SUPPORTED.0)
         );
+    }
+
+    /// A cooler named by only one of the two masks survives `GET_CONTROL` -> `SET_CONTROL`.
+    #[test]
+    fn r595_fan_control_round_trips_records_named_by_either_mask() {
+        for (group, selected) in [(1, 0), (0, 1), (0b01, 0b10), (0b11, 0b01), (1 << 15, 0)] {
+            let mut v580 = reply(
+                SIZE_580_FAN_COOLER_CONTROL,
+                &[(0x00, 0xff), (0x04, group), (0x08, selected)],
+            );
+            let active = group | selected;
+            for i in (0..FAN_COOLER_COUNT).filter(|i| active & (1 << i) != 0) {
+                let at = 0x10 + i * FAN_COOLER_CONTROL_ENTRY_580;
+                wr32(&mut v580, at, FAN_COOLER_TYPE_580);
+                for word in 1..FAN_COOLER_CONTROL_ENTRY_580 / 4 {
+                    wr32(&mut v580, at + word * 4, (i * 0x100 + word) as u32);
+                }
+            }
+
+            let mut r620 = vec![0u8; SIZE_595_FAN_COOLER_CONTROL];
+            decode_single_reply(CMD_FAN_COOLER_GET_CONTROL, &v580, &mut r620).unwrap();
+            assert_eq!(rd32(&r620, 0x04), group);
+            assert_eq!(rd32(&r620, 0x0c), selected);
+            for i in 0..FAN_COOLER_COUNT {
+                let named = active & (1 << i) != 0;
+                assert_eq!(
+                    rd32(&r620, 0x14 + i * FAN_COOLER_CONTROL_ENTRY_595),
+                    if named { FAN_COOLER_TYPE_595 } else { 0 }
+                );
+            }
+
+            let mut back = vec![0u8; SIZE_580_FAN_COOLER_CONTROL];
+            encode_single_req(CMD_FAN_COOLER_SET_CONTROL, &r620, &mut back).unwrap();
+            assert_eq!(back, v580);
+        }
     }
 
     include!("r595_reply_vectors.rs");
