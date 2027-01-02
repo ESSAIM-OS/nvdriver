@@ -55,6 +55,17 @@ pub fn cmd_set_data_poll() -> u32 {
 pub fn cmd_get_supported_features() -> u32 {
     profile().cmd_get_supported_features
 }
+/// `perfDevUtil` (`RUSD_PERF_DEVICE_UTILIZATION`, `SHADOW_BLOCKS[3]`) in the 620 shadow layout:
+/// `lastModifiedTimestamp` at +0, `gpuPercentBusy` at +8, `memoryPercentBusy` at +12 (`cl00de.h`).
+pub const PERF_DEV_UTIL_620: u32 = 1992;
+pub const PERF_DEV_UTIL_BYTES: u32 = 48;
+pub const PERF_DEV_UTIL_GPU_PCT_BUSY: u32 = PERF_DEV_UTIL_620 + 8;
+pub const PERF_DEV_UTIL_MEM_PCT_BUSY: u32 = PERF_DEV_UTIL_620 + 12;
+/// `temperatures[RUSD_TEMPERATURE_TYPE_MEMORY]` (`SHADOW_BLOCKS[8]`) in the 620 shadow layout:
+/// `lastModifiedTimestamp` at +0, `temperature` (`NvTemp` signed 24.8 fixed point) at +8.
+pub const TEMP_MEM_620: u32 = 2328;
+pub const TEMP_MEM_BYTES: u32 = 16;
+pub const TEMP_MEM_VALUE_620: u32 = TEMP_MEM_620 + 8;
 /// `RUSD_FEATURE_NON_POLLING | RUSD_FEATURE_POLLING`: what `subdeviceCtrlCmdRusdGetSupportedFeatures_IMPL` answers
 /// for a bare-metal GSP client without confidential computing.
 pub const FEATURES_GSP_CLIENT: u32 = 0x1 | 0x2;

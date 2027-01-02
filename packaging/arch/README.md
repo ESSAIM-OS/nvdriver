@@ -5,7 +5,7 @@ From an isolated checkout on Arch Linux x86_64, install the matching `linux` and
 and `zstd`. Run:
 
 ```sh
-MAKEFLAGS=-j2 bash packaging/arch/build-release.sh v0.4.2 /path/to/output
+MAKEFLAGS=-j2 bash packaging/arch/build-release.sh v0.5.2 /path/to/output
 ```
 
 The script uses the installed headers rather than the running kernel's version.

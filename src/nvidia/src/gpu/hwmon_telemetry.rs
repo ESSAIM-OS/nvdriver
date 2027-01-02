@@ -267,6 +267,50 @@ impl HwmonSample {
         self.valid_mask |= VALID_PIN_TELEMETRY;
         true
     }
+
+    /// Merges live channels from a RUSD shadow sample into an R580 poll sample without
+    /// propagating `VALID_LIMITS_LIVE` or `VALID_SOURCE_AGE`: R580 thermal limits stay
+    /// static cached thresholds, `hwmon_poll_ms` remains authoritative (no background
+    /// 500 ms observer wakeup for remaining RPCs), and the caller dates the combined poll.
+    pub fn merge_rusd_r580(&mut self, rusd: &HwmonSample) {
+        let m = rusd.valid_mask;
+        if m & VALID_TEMP != 0 {
+            self.temp_mc = rusd.temp_mc;
+            self.valid_mask |= VALID_TEMP;
+        }
+        if m & VALID_TEMP_MEM != 0 {
+            self.temp_mem_mc = rusd.temp_mem_mc;
+            self.valid_mask |= VALID_TEMP_MEM;
+        }
+        if m & VALID_POWER != 0 {
+            self.power_uw = rusd.power_uw;
+            self.valid_mask |= VALID_POWER;
+        }
+        if m & VALID_POWER_CAP != 0 {
+            self.power_cap_uw = rusd.power_cap_uw;
+            self.valid_mask |= VALID_POWER_CAP;
+        }
+        if m & VALID_GPC_CLK != 0 {
+            self.gpc_mhz = rusd.gpc_mhz;
+            self.valid_mask |= VALID_GPC_CLK;
+        }
+        if m & VALID_MEM_CLK != 0 {
+            self.mem_mhz = rusd.mem_mhz;
+            self.valid_mask |= VALID_MEM_CLK;
+        }
+        if m & VALID_GPU_UTIL != 0 {
+            self.gpu_util_pct = rusd.gpu_util_pct;
+            self.valid_mask |= VALID_GPU_UTIL;
+        }
+        if m & VALID_MEM_UTIL != 0 {
+            self.mem_util_pct = rusd.mem_util_pct;
+            self.valid_mask |= VALID_MEM_UTIL;
+        }
+        if m & VALID_PSTATE != 0 {
+            self.pstate = rusd.pstate;
+            self.valid_mask |= VALID_PSTATE;
+        }
+    }
 }
 
 use crate::le::{get::u32 as rd32, set::u32 as wr32};
@@ -452,6 +496,20 @@ pub fn decode_thermal_channel_status(buf: &[u8], ch: Option<u8>) -> Option<i32> 
     }
     let base = 0x28 + selected_status_slot(buf, ch)? * 0x38;
     temp_millic(rd32(buf, base + 4)? as i32)
+}
+
+/// Returns `true` when `0x2080_853b` reports an unpopulated `>= 250 °C` sentinel (e.g. `0xff00` = `255.0 °C`) for `ch`.
+pub fn is_thermal_channel_unpopulated(buf: &[u8], ch: u8) -> bool {
+    if buf.len() < 0x28 + 0x38 {
+        return false;
+    }
+    let Some(slot) = selected_status_slot(buf, Some(ch)) else {
+        return false;
+    };
+    let Some(raw) = rd32(buf, 0x28 + slot * 0x38 + 4) else {
+        return false;
+    };
+    fxp24_8_to_millic_i64(raw as i32) >= 250_000
 }
 
 /// An `NvTemp` (signed 24.8 fixed point Celsius) as millidegrees, when it is a plausible reading.
@@ -745,9 +803,9 @@ pub fn decode_current_pstate(buf: &[u8]) -> Option<u32> {
 /// 615.71.09 and 620.85.02); a profile with a larger one leaves that section out.
 const RUSD_SECTION_MAX: usize = 64;
 
-/// The RUSD sections [`sample_from_rusd`] reads, in [`RusdFreshness`] order: temperature, instantaneous power,
-/// power limit, clocks, P-state.
-const RUSD_SECTIONS: usize = 5;
+/// The RUSD sections read via [`RusdFreshness`]: temperature, instantaneous power, power limit, clocks, P-state,
+/// plus the 620-shadow R580 extras (VRAM memory temperature and GPU/memory utilization).
+const RUSD_SECTIONS: usize = 7;
 
 /// How recently each section [`sample_from_rusd`] reads last changed. A section GSP-RM stopped updating keeps a valid
 /// timestamp, so validity alone would serve its last values indefinitely: a section's fields are served only while
@@ -959,6 +1017,361 @@ pub fn sample_from_rusd(
     }
     if let Some(measured) = clock.earliest_ns {
         s.set_source_age(measured, max_age_ns);
+    }
+    s
+}
+
+/// Reads the RUSD shadow-buffer sections that GSP-RM 580 populates into page 0 (`temperatures[MEMORY]` and
+/// `perfDevUtil`) beyond [`DriverProfile::rusd`], applying [`RusdFreshness`] checks with the same `max_age_ns`.
+/// Verified live on Blackwell `GB20x` against `0x2080_853b` VRAM channel and `0x2080_a097` (`%`).
+pub fn sample_shadow_rusd_extras(
+    access: &mut impl crate::rmapi::rusd::SectionAccess,
+    fresh: &mut RusdFreshness,
+    now_ns: u64,
+    max_age_ns: u64,
+    s: &mut HwmonSample,
+) {
+    use crate::rmapi::rusd;
+    let rd = &mut |off: u64, out: &mut [u8]| rusd::read_section(access, off, out);
+    let mut buf = [0u8; RUSD_SECTION_MAX];
+    let mut clock = RusdClock {
+        fresh,
+        now_ns,
+        max_age_ns,
+        earliest_ns: None,
+    };
+    let ([temp_mem], _) = rusd_fields(
+        rd,
+        &mut buf,
+        &mut clock,
+        5,
+        rusd::TEMP_MEM_620,
+        rusd::TEMP_MEM_BYTES,
+        [rusd::TEMP_MEM_VALUE_620],
+    );
+    if let Some(mc) = temp_mem.and_then(|raw| temp_millic(raw as i32)) {
+        s.temp_mem_mc = mc;
+        s.valid_mask |= VALID_TEMP_MEM;
+    }
+    let ([gpu_busy, mem_busy], _) = rusd_fields(
+        rd,
+        &mut buf,
+        &mut clock,
+        6,
+        rusd::PERF_DEV_UTIL_620,
+        rusd::PERF_DEV_UTIL_BYTES,
+        [
+            rusd::PERF_DEV_UTIL_GPU_PCT_BUSY,
+            rusd::PERF_DEV_UTIL_MEM_PCT_BUSY,
+        ],
+    );
+    if let Some(p) = gpu_busy.filter(|&v| v <= 100) {
+        s.gpu_util_pct = p;
+        s.valid_mask |= VALID_GPU_UTIL;
+    }
+    if let Some(p) = mem_busy.filter(|&v| v <= 100) {
+        s.mem_util_pct = p;
+        s.valid_mask |= VALID_MEM_UTIL;
+    }
+}
+
+const SHADOW_SECTIONS: usize = 7;
+/// Single-interval slack above the slowest shadow section cadence (`1000 ms` for `perfDevUtil`)
+/// when checking whether an initial PTIMER anchor already reflected a pre-existing freeze.
+const SHADOW_PERIOD_SLACK_NS: u64 = 1_500_000_000;
+/// Maximum host polling gap (`120 s`) bridged continuously by PTIMER shadow freshness.
+const SHADOW_MAX_GAP_NS: u64 = 120_000_000_000;
+
+/// GPU PTIMER timestamp tracking for R580 shadow RUSD (`0x00de`) polling
+/// (stock divergence SD-essaim-2).
+///
+/// [`RusdFreshness`] dates changes conservatively to the previous host read, so callers polling
+/// slower than `2.5 s` (such as `essaim-agent` at `5 s`) otherwise miss every RUSD block even
+/// when GSP-RM updates them every `500 ms` / `1000 ms`. On R580 shadow buffers, every section begins
+/// with a monotonic GPU PTIMER nanosecond timestamp written by GSP-RM; comparing elapsed PTIMER
+/// nanoseconds against elapsed host monotonic nanoseconds proves actual sample age per section
+/// across sparse polls while still failing closed if any section freezes.
+///
+/// All-zero representation is valid (`Heap::zeroed()`).
+#[derive(Debug, PartialEq, Eq)]
+pub struct RusdShadowFreshness {
+    seen_mask: u8,
+    seeded_mask: u8,
+    anchor_host_ns: [u64; SHADOW_SECTIONS],
+    anchor_ts: [u64; SHADOW_SECTIONS],
+    prev_host_ns: [u64; SHADOW_SECTIONS],
+    prev_ts: [u64; SHADOW_SECTIONS],
+    last_seed_ns: [u64; SHADOW_SECTIONS],
+    changed_anchor_ns: [u64; SHADOW_SECTIONS],
+    seed_ts: [u64; SHADOW_SECTIONS],
+}
+
+impl Default for RusdShadowFreshness {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RusdShadowFreshness {
+    pub const fn new() -> Self {
+        Self {
+            seen_mask: 0,
+            seeded_mask: 0,
+            anchor_host_ns: [0; SHADOW_SECTIONS],
+            anchor_ts: [0; SHADOW_SECTIONS],
+            prev_host_ns: [0; SHADOW_SECTIONS],
+            prev_ts: [0; SHADOW_SECTIONS],
+            last_seed_ns: [0; SHADOW_SECTIONS],
+            changed_anchor_ns: [0; SHADOW_SECTIONS],
+            seed_ts: [0; SHADOW_SECTIONS],
+        }
+    }
+
+    /// Clears freshness tracking in place when RUSD is (re-)linked without emitting a large struct copy/fill.
+    pub fn reset(&mut self) {
+        self.seen_mask = 0;
+        self.seeded_mask = 0;
+    }
+
+    fn section_offsets() -> [u32; SHADOW_SECTIONS] {
+        let t = &crate::profile::current().rusd.telemetry;
+        [
+            t.temp_gpu,
+            t.inst_power,
+            t.power_limit,
+            t.clk,
+            t.pstate,
+            crate::rmapi::rusd::TEMP_MEM_620,
+            crate::rmapi::rusd::PERF_DEV_UTIL_620,
+        ]
+    }
+
+    fn evaluate_section(
+        &mut self,
+        idx: usize,
+        cur_ts: u64,
+        now_ns: u64,
+        base_max_age_ns: u64,
+    ) -> (bool, bool, u64, u64) {
+        if idx >= SHADOW_SECTIONS {
+            return (false, false, 0, 0);
+        }
+        let bit = 1u8 << idx;
+        let (
+            Some(anchor_host),
+            Some(anchor_ts),
+            Some(prev_host),
+            Some(prev_ts),
+            Some(last_seed),
+            Some(changed_anchor),
+            Some(seed_ts),
+        ) = (
+            self.anchor_host_ns.get_mut(idx),
+            self.anchor_ts.get_mut(idx),
+            self.prev_host_ns.get_mut(idx),
+            self.prev_ts.get_mut(idx),
+            self.last_seed_ns.get_mut(idx),
+            self.changed_anchor_ns.get_mut(idx),
+            self.seed_ts.get_mut(idx),
+        )
+        else {
+            return (false, false, 0, 0);
+        };
+
+        if cur_ts == 0
+            || cur_ts >= crate::rmapi::rusd::SEQ_START
+            || !crate::rmapi::rusd::seq_valid(cur_ts)
+        {
+            return (false, false, 0, 0);
+        }
+
+        if self.seen_mask & bit == 0 {
+            self.seen_mask |= bit;
+            *anchor_host = now_ns;
+            *anchor_ts = cur_ts;
+            *prev_host = now_ns;
+            *prev_ts = cur_ts;
+            return (true, false, 0, 0);
+        }
+
+        if cur_ts < *prev_ts {
+            *anchor_host = now_ns;
+            *anchor_ts = cur_ts;
+            *prev_host = now_ns;
+            *prev_ts = cur_ts;
+            self.seeded_mask &= !bit;
+            return (false, false, 0, 0);
+        }
+
+        let dt_host = now_ns.saturating_sub(*prev_host);
+        let dt_gpu = cur_ts - *prev_ts;
+        *prev_host = now_ns;
+        *prev_ts = cur_ts;
+
+        if dt_gpu > dt_host.saturating_add(SHADOW_PERIOD_SLACK_NS) {
+            *anchor_host = now_ns;
+            *anchor_ts = cur_ts;
+            return (false, false, 0, 0);
+        }
+
+        let max_drift = now_ns.saturating_sub(*anchor_host).min(dt_host >> 11);
+        *anchor_host = anchor_host.saturating_add(max_drift);
+        let host_el = now_ns.saturating_sub(*anchor_host);
+        let gpu_el = cur_ts.saturating_sub(*anchor_ts);
+        let est_age = if gpu_el >= host_el {
+            *anchor_host = now_ns;
+            *anchor_ts = cur_ts;
+            0
+        } else {
+            host_el - gpu_el
+        };
+
+        if self.seeded_mask & bit == 0 {
+            return (true, false, 0, est_age);
+        }
+        if est_age > base_max_age_ns {
+            return (false, false, 0, est_age);
+        }
+        let span = if cur_ts != *seed_ts {
+            now_ns.saturating_sub(*last_seed)
+        } else {
+            now_ns.saturating_sub(*changed_anchor)
+        };
+        if span <= SHADOW_MAX_GAP_NS {
+            (true, true, span, est_age)
+        } else {
+            self.seeded_mask &= !bit;
+            (true, false, 0, est_age)
+        }
+    }
+
+    fn record_copied(&mut self, idx: usize, cur_ts: u64, now_ns: u64) {
+        if idx >= SHADOW_SECTIONS {
+            return;
+        }
+        let bit = 1u8 << idx;
+        let (Some(last_seed), Some(changed_anchor), Some(seed_ts)) = (
+            self.last_seed_ns.get_mut(idx),
+            self.changed_anchor_ns.get_mut(idx),
+            self.seed_ts.get_mut(idx),
+        ) else {
+            return;
+        };
+        if self.seeded_mask & bit == 0 {
+            self.seeded_mask |= bit;
+            *seed_ts = cur_ts;
+            *last_seed = now_ns;
+            *changed_anchor = now_ns;
+        } else if cur_ts != *seed_ts {
+            *changed_anchor = *last_seed;
+            *last_seed = now_ns;
+            *seed_ts = cur_ts;
+        } else {
+            *last_seed = now_ns;
+        }
+    }
+}
+
+struct ShadowFilteredAccess<'a, A: crate::rmapi::rusd::SectionAccess> {
+    inner: &'a mut A,
+    offsets: [u32; SHADOW_SECTIONS],
+    allow_mask: u8,
+    copied_mask: u8,
+}
+
+impl<'a, A: crate::rmapi::rusd::SectionAccess> ShadowFilteredAccess<'a, A> {
+    fn index_of(&self, offset: u64) -> Option<usize> {
+        let off = u32::try_from(offset).ok()?;
+        self.offsets.iter().position(|&x| x == off)
+    }
+}
+
+impl<A: crate::rmapi::rusd::SectionAccess> crate::rmapi::rusd::SectionAccess
+    for ShadowFilteredAccess<'_, A>
+{
+    fn timestamp(&mut self, offset: u64) -> Result<u64, nv_rs_abi::NvStatus> {
+        if let Some(idx) = self.index_of(offset) {
+            if self.allow_mask & (1u8 << idx) == 0 {
+                return Err(crate::rmapi::status::INVALID_STATE);
+            }
+        }
+        self.inner.timestamp(offset)
+    }
+
+    fn copy(&mut self, offset: u64, out: &mut [u8]) -> nv_rs_abi::NvStatus {
+        let idx = self.index_of(offset);
+        if let Some(i) = idx {
+            if self.allow_mask & (1u8 << i) == 0 {
+                return crate::rmapi::status::INVALID_STATE;
+            }
+        }
+        let st = self.inner.copy(offset, out);
+        if st == nv_rs_abi::NvStatus::OK {
+            if let Some(i) = idx {
+                self.copied_mask |= 1u8 << i;
+            }
+        }
+        st
+    }
+}
+
+/// Samples all supported R580 shadow RUSD sections using [`RusdShadowFreshness`] so slow caller
+/// cadences stay served while still failing closed per section if GSP PTIMER stalls.
+pub fn sample_from_shadow_rusd(
+    access: &mut impl crate::rmapi::rusd::SectionAccess,
+    shadow: &mut RusdShadowFreshness,
+    fresh: &mut RusdFreshness,
+    now_ns: u64,
+    base_max_age_ns: u64,
+) -> HwmonSample {
+    let offsets = RusdShadowFreshness::section_offsets();
+    let mut ts_vals = [0u64; SHADOW_SECTIONS];
+    let mut allow_mask = 0u8;
+    let mut needed_max_gap = 0u64;
+    let mut max_fresh_est_age = 0u64;
+
+    for (idx, (&off, ts_slot)) in offsets.iter().zip(ts_vals.iter_mut()).enumerate() {
+        let Ok(cur_ts) = access.timestamp(u64::from(off)) else {
+            continue;
+        };
+        *ts_slot = cur_ts;
+        let (allow, is_fresh, span, est_age) =
+            shadow.evaluate_section(idx, cur_ts, now_ns, base_max_age_ns);
+        if allow {
+            allow_mask |= 1u8 << idx;
+        }
+        if is_fresh {
+            if span > needed_max_gap {
+                needed_max_gap = span;
+            }
+            if est_age > max_fresh_est_age {
+                max_fresh_est_age = est_age;
+            }
+        }
+    }
+
+    let shadow_window_ns = base_max_age_ns
+        .max(needed_max_gap.saturating_add(1_000_000_000))
+        .min(SHADOW_MAX_GAP_NS.saturating_add(1_000_000_000));
+
+    let mut filtered = ShadowFilteredAccess {
+        inner: access,
+        offsets,
+        allow_mask,
+        copied_mask: 0,
+    };
+    let mut s = sample_from_rusd(&mut filtered, fresh, now_ns, shadow_window_ns);
+    sample_shadow_rusd_extras(&mut filtered, fresh, now_ns, shadow_window_ns, &mut s);
+    let copied_mask = filtered.copied_mask;
+
+    for (idx, &cur_ts) in ts_vals.iter().enumerate() {
+        if copied_mask & (1u8 << idx) != 0 {
+            shadow.record_copied(idx, cur_ts, now_ns);
+        }
+    }
+    if s.valid_mask & VALID_SOURCE_AGE != 0 {
+        let measured_ns = now_ns.saturating_sub(max_fresh_est_age);
+        s.set_source_age(measured_ns, base_max_age_ns);
     }
     s
 }
@@ -2269,5 +2682,198 @@ mod tests {
         assert_eq!(filtered.temp_mc, 64_500);
         assert_eq!(filtered.temp_hotspot_mc, 0);
         assert_eq!(filtered.temp_mem_mc, 86_000);
+    }
+
+    #[test]
+    fn rusd_shadow_extras_reads_vram_temp_and_util_and_merge_clears_live_limits() {
+        use crate::rmapi::rusd;
+        let mut b = filled_rusd();
+        let mut fresh = RusdFreshness::new();
+        b.put32(rusd::TEMP_MEM_VALUE_620, 68 << 8);
+        b.put32(rusd::PERF_DEV_UTIL_GPU_PCT_BUSY, 100);
+        b.put32(rusd::PERF_DEV_UTIL_MEM_PCT_BUSY, 12);
+
+        // Baseline read records sequences without serving.
+        stamp_all(&mut b, 0x100);
+        b.put64(rusd::TEMP_MEM_620, 0x100);
+        b.put64(rusd::PERF_DEV_UTIL_620, 0x100);
+        let mut s = sample_from_rusd(&mut b, &mut fresh, 100 * MS, MAX_AGE);
+        sample_shadow_rusd_extras(&mut b, &mut fresh, 100 * MS, MAX_AGE, &mut s);
+        assert_eq!(s.valid_mask, VALID_LIMITS_LIVE);
+
+        // Next update serves core sections + VRAM temperature + GPU/memory utilization.
+        stamp_all(&mut b, 0x200);
+        b.put64(rusd::TEMP_MEM_620, 0x200);
+        b.put64(rusd::PERF_DEV_UTIL_620, 0x200);
+        let mut s2 = sample_from_rusd(&mut b, &mut fresh, 600 * MS, MAX_AGE);
+        sample_shadow_rusd_extras(&mut b, &mut fresh, 600 * MS, MAX_AGE, &mut s2);
+        assert_eq!(
+            s2.valid_mask,
+            SERVED | VALID_TEMP_MEM | VALID_GPU_UTIL | VALID_MEM_UTIL
+        );
+        assert_eq!(s2.temp_mem_mc, 68_000);
+        assert_eq!((s2.gpu_util_pct, s2.mem_util_pct), (100, 12));
+
+        // merge_rusd_r580 keeps static thermal limits and does not inherit VALID_LIMITS_LIVE / VALID_SOURCE_AGE.
+        let mut merged = HwmonSample::default();
+        merged.set_thermal_limit_mc(THERMAL_EVENT_SLOWDOWN, 90_000);
+        merged.merge_rusd_r580(&s2);
+        assert_eq!(
+            merged.valid_mask,
+            VALID_TEMP_MAX
+                | VALID_TEMP
+                | VALID_TEMP_MEM
+                | VALID_POWER
+                | VALID_POWER_CAP
+                | VALID_GPC_CLK
+                | VALID_MEM_CLK
+                | VALID_GPU_UTIL
+                | VALID_MEM_UTIL
+                | VALID_PSTATE
+        );
+        assert_eq!((merged.temp_max_mc, merged.temp_mem_mc), (90_000, 68_000));
+
+        // Out-of-range GPU busy percentage (>100) is rejected while valid mem_util_pct and still-fresh temp_mem publish.
+        b.put32(rusd::PERF_DEV_UTIL_GPU_PCT_BUSY, 101);
+        b.put64(rusd::PERF_DEV_UTIL_620, 0x300);
+        let mut s3 = HwmonSample::default();
+        sample_shadow_rusd_extras(&mut b, &mut fresh, 900 * MS, MAX_AGE, &mut s3);
+        assert_eq!(s3.valid_mask, VALID_TEMP_MEM | VALID_MEM_UTIL);
+        assert_eq!(s3.temp_mem_mc, 68_000);
+        assert_eq!((s3.gpu_util_pct, s3.mem_util_pct), (0, 12));
+    }
+
+    #[test]
+    fn shadow_rusd_serves_five_second_polls_when_gpu_timestamps_advance() {
+        use crate::rmapi::rusd;
+        let t = &crate::profile::current().rusd.telemetry;
+        let mut b = filled_rusd();
+        b.put32(rusd::TEMP_MEM_VALUE_620, 60 << 8);
+        b.put32(rusd::PERF_DEV_UTIL_GPU_PCT_BUSY, 100);
+        b.put32(rusd::PERF_DEV_UTIL_MEM_PCT_BUSY, 5);
+
+        let set_ts = |buf: &mut Rusd, ts: u64| {
+            stamp_all(buf, ts);
+            buf.put64(rusd::TEMP_MEM_620, ts);
+            buf.put64(rusd::PERF_DEV_UTIL_620, ts);
+        };
+
+        let mut fresh = RusdFreshness::new();
+        let mut shadow = RusdShadowFreshness::new();
+        let base_window = 2500 * MS;
+
+        // Poll 0 seeds baseline timestamps without serving values yet.
+        set_ts(&mut b, 10_000 * MS);
+        let s0 = sample_from_shadow_rusd(&mut b, &mut shadow, &mut fresh, 20_000 * MS, base_window);
+        assert_eq!(s0.valid_mask & ALL_RUSD, 0);
+
+        // Poll 1 arrives 5 s later (`> 2.5 s`); PTIMER advanced by 5 s so all 7 sections serve.
+        let expected_all = ALL_RUSD | VALID_TEMP_MEM | VALID_GPU_UTIL | VALID_MEM_UTIL;
+        set_ts(&mut b, 15_000 * MS);
+        let s1 = sample_from_shadow_rusd(&mut b, &mut shadow, &mut fresh, 25_000 * MS, base_window);
+        assert_eq!(s1.valid_mask & expected_all, expected_all);
+        assert_eq!(s1.temp_mem_mc, 60_000);
+        assert_eq!((s1.gpu_util_pct, s1.mem_util_pct), (100, 5));
+
+        // Poll 2 arrives 300 ms later before GSP's next 500 ms tick (`ts` unchanged): still served.
+        let s2 = sample_from_shadow_rusd(&mut b, &mut shadow, &mut fresh, 25_300 * MS, base_window);
+        assert_eq!(s2.valid_mask & expected_all, expected_all);
+
+        // Poll 3 arrives another 5 s later: keeps serving.
+        set_ts(&mut b, 20_300 * MS);
+        let s3 = sample_from_shadow_rusd(&mut b, &mut shadow, &mut fresh, 30_300 * MS, base_window);
+        assert_eq!(s3.valid_mask & expected_all, expected_all);
+        assert_eq!(
+            rd32(&b.0, t.clk_graphics_khz as usize).unwrap_or(0) / 1000,
+            s3.gpc_mhz
+        );
+    }
+
+    #[test]
+    fn shadow_rusd_rejects_preexisting_stall_before_first_poll() {
+        use crate::rmapi::rusd;
+        let mut b = filled_rusd();
+        b.put32(rusd::TEMP_MEM_VALUE_620, 62 << 8);
+        b.put32(rusd::PERF_DEV_UTIL_GPU_PCT_BUSY, 99);
+        b.put32(rusd::PERF_DEV_UTIL_MEM_PCT_BUSY, 1);
+
+        let set_ts = |buf: &mut Rusd, ts: u64| {
+            stamp_all(buf, ts);
+            buf.put64(rusd::TEMP_MEM_620, ts);
+            buf.put64(rusd::PERF_DEV_UTIL_620, ts);
+        };
+
+        let mut fresh = RusdFreshness::new();
+        let mut shadow = RusdShadowFreshness::new();
+        let base_window = 2500 * MS;
+
+        // Poll 0 observes an ancient timestamp frozen 10 s earlier, then at t=25 s GSP wakes once
+        // 4 s before the poll (`dt_gpu = 11 s > dt_host + 1.5 s` -> stale Poll 0 caught, rejected!).
+        set_ts(&mut b, 10_000 * MS);
+        let _ = sample_from_shadow_rusd(&mut b, &mut shadow, &mut fresh, 20_000 * MS, base_window);
+
+        set_ts(&mut b, 21_000 * MS);
+        let s1 = sample_from_shadow_rusd(&mut b, &mut shadow, &mut fresh, 25_000 * MS, base_window);
+        assert_eq!(s1.valid_mask & ALL_RUSD, 0);
+
+        // Once GSP continues advancing at normal pace, Poll 2 at t=30 s serves cleanly.
+        set_ts(&mut b, 26_000 * MS);
+        let s2 = sample_from_shadow_rusd(&mut b, &mut shadow, &mut fresh, 30_000 * MS, base_window);
+        let expected_all = ALL_RUSD | VALID_TEMP_MEM | VALID_GPU_UTIL | VALID_MEM_UTIL;
+        assert_eq!(s2.valid_mask & expected_all, expected_all);
+    }
+
+    #[test]
+    fn shadow_rusd_rejects_frozen_section_while_serving_live_sections() {
+        use crate::rmapi::rusd;
+        let mut b = filled_rusd();
+        b.put32(rusd::TEMP_MEM_VALUE_620, 62 << 8);
+        b.put32(rusd::PERF_DEV_UTIL_GPU_PCT_BUSY, 99);
+        b.put32(rusd::PERF_DEV_UTIL_MEM_PCT_BUSY, 1);
+
+        let set_ts = |buf: &mut Rusd, ts: u64, util_ts: u64| {
+            stamp_all(buf, ts);
+            buf.put64(rusd::TEMP_MEM_620, ts);
+            buf.put64(rusd::PERF_DEV_UTIL_620, util_ts);
+        };
+
+        let mut fresh = RusdFreshness::new();
+        let mut shadow = RusdShadowFreshness::new();
+        let base_window = 2500 * MS;
+
+        set_ts(&mut b, 10_000 * MS, 10_000 * MS);
+        let _ = sample_from_shadow_rusd(&mut b, &mut shadow, &mut fresh, 20_000 * MS, base_window);
+
+        set_ts(&mut b, 15_000 * MS, 15_000 * MS);
+        let s1 = sample_from_shadow_rusd(&mut b, &mut shadow, &mut fresh, 25_000 * MS, base_window);
+        assert_ne!(s1.valid_mask & VALID_GPU_UTIL, 0);
+
+        // Freeze only `perfDevUtil` at 15 s while all other 6 sections reach 20 s at host t=30 s.
+        set_ts(&mut b, 20_000 * MS, 15_000 * MS);
+        let s2 = sample_from_shadow_rusd(&mut b, &mut shadow, &mut fresh, 30_000 * MS, base_window);
+        let expected_live = ALL_RUSD | VALID_TEMP_MEM;
+        assert_eq!(
+            s2.valid_mask & (expected_live | VALID_GPU_UTIL | VALID_MEM_UTIL),
+            expected_live
+        );
+    }
+
+    #[test]
+    fn unpopulated_thermal_channel_sentinel_matches_only_selected_channel() {
+        let mut st = vec![0u8; LEN_THERMAL_CHANNEL_GET_STATUS];
+        assert!(!is_thermal_channel_unpopulated(&st, 0));
+
+        assert!(encode_thermal_channel_status_mask_req(
+            &mut st,
+            (1 << 0) | (1 << 1) | (1 << 2)
+        ));
+        // Ch 0 = 255.0 C (`0xff00` sentinel), ch 1 = 58.0 C, ch 2 = 64.0 C.
+        wr32(&mut st, 0x28 + 4, 0xff00);
+        wr32(&mut st, 0x28 + 0x38 + 4, 58 << 8);
+        wr32(&mut st, 0x28 + 2 * 0x38 + 4, 64 << 8);
+        assert!(is_thermal_channel_unpopulated(&st, 0));
+        assert!(!is_thermal_channel_unpopulated(&st, 1));
+        assert!(!is_thermal_channel_unpopulated(&st, 2));
+        assert!(!is_thermal_channel_unpopulated(&st, 5));
     }
 }

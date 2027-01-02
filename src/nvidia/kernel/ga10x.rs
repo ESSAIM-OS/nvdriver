@@ -1188,6 +1188,7 @@ pub(crate) struct Ga10xGpu {
     hwmon_therm_mem_ch: u8,
     /// Bit 0 = `hwmon_therm_ch`, bit 1 = `hwmon_therm_hotspot_ch`, bit 2 = `hwmon_therm_mem_ch`.
     hwmon_therm_valid_bits: u8,
+    hwmon_hotspot_dead_streak: u8,
     hwmon_pwr_mask: u32,
     hwmon_pwr_policy_hint: u8,
     hwmon_pwr_policy_idx: u8,
@@ -1246,6 +1247,8 @@ pub(crate) struct Ga10xGpu {
     /// When each RUSD section the hwmon sample reads last changed (`hwmon_telemetry::RusdFreshness`); reset whenever
     /// the buffer is linked to a GSP-RM.
     pub rusd_fresh: nv_rs_core::gpu::hwmon_telemetry::RusdFreshness,
+    /// Per-section GPU PTIMER anchor tracking for R580 shadow RUSD (`all-zero valid for Heap::zeroed()`).
+    pub rusd_shadow_fresh: nv_rs_core::gpu::hwmon_telemetry::RusdShadowFreshness,
     /// The kernel address and length of the RUSD buffer bytes userspace maps (the 620 copy of a shadow buffer),
     /// set while [`Self::rusd_linked`]: where the kernel side writes the stock CPU-RM's `bar1MemoryInfo` and
     /// `pmaMemoryInfo` (`gsp_route::rusd_write_bar1`, `gsp_route::rusd_mem_refresh`). The buffer is the RM API
@@ -2002,13 +2005,13 @@ impl Ga10xGpu {
         ) {
             return true;
         }
-        let raw = ga10x_gsp::alloc_zeroed(co::PERF_LIMITS_SET_STATUS_V2_BYTES);
+        let len = co::PERF_LIMITS_SET_STATUS_V2_BYTES;
+        let raw = ga10x_gsp::alloc_zeroed(len);
         if raw.is_null() {
             return false;
         }
-        // SAFETY: `alloc_zeroed` returned `co::PERF_LIMITS_SET_STATUS_V2_BYTES` writable bytes.
-        let buf =
-            unsafe { core::slice::from_raw_parts_mut(raw, co::PERF_LIMITS_SET_STATUS_V2_BYTES) };
+        // SAFETY: `alloc_zeroed` returned `len` writable bytes.
+        let buf = unsafe { core::slice::from_raw_parts_mut(raw, len) };
         let freq_khz = match co::encode_mem_clk_ceiling_with_mode(buf, max_mhz, eff_lock) {
             Some(khz) => khz,
             None => {
@@ -3143,8 +3146,8 @@ impl Ga10xGpu {
     }
 
     /// Page-table writes made visible to the GPU before a TLB invalidate ([`Ga10xMem::flush_pt_writes`]) on Turing,
-    /// Ampere and Ada. Other chips keep [`Self::fb_flush`]: `ZERO_FB` ones have their tables in system memory (stock
-    /// `kbusFlush_GB10B`), and the read-only flush stock does on Hopper and Blackwell is not yet tried on them.
+    /// Ampere and Ada. Other chips keep [`Self::fb_flush`]: `ZERO_FB` ones have their tables in system memory
+    /// (stock `kbusFlush_GB10B`).
     pub fn flush_pt_writes(&mut self) -> Result<(), i32> {
         if self.mem.zero_fb || self.mem.flush_mode != fw::SysmembarFlush::LegacyUflush {
             return self.fb_flush();
@@ -3835,6 +3838,7 @@ impl Ga10xGpu {
         }
         if bits != 0 {
             self.hwmon_therm_valid_bits = bits;
+            self.hwmon_hotspot_dead_streak = 0;
             self.hwmon_disc.therm_ch_state = nv_rs_core::gpu::hwmon_telemetry::PROBE_READY;
         }
     }
@@ -4328,6 +4332,14 @@ impl Ga10xGpu {
         // outlast the adapter's entire served-age window. Date the batch
         // conservatively from the first live request, after static discovery.
         let started_ns = ga10x_gsp::now_ns();
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            // SAFETY: caller holds the RM API node lock (same precondition as `self.gmc()` above).
+            let rusd = unsafe {
+                crate::rmapi_node::ga10x_rusd_hwmon_sample_r580(self, hwmon_poll_ms_val())
+            };
+            s.merge_rusd_r580(&rusd);
+        }
         self.poll_hwmon_live(&mut s);
         // Static limits persist and pins carry their own acquisition age.
         let independent = ht::VALID_TEMP_MAX
@@ -4353,17 +4365,51 @@ impl Ga10xGpu {
     ) {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
         let therm_map = self.hwmon_therm_map();
-        let therm_mask = therm_map.poll_mask();
-        if therm_mask != 0 {
+        let mut therm_need_mask = 0u32;
+        if let Some(ch) = therm_map.gpu_edge {
+            if (s.valid_mask & ht::VALID_TEMP) == 0 && ch < 32 {
+                therm_need_mask |= 1u32 << ch;
+            }
+        }
+        let mut polled_hotspot_ch = None;
+        if let Some(ch) = therm_map.gpu_hotspot {
+            if (s.valid_mask & ht::VALID_TEMP_HOTSPOT) == 0 && ch < 32 {
+                therm_need_mask |= 1u32 << ch;
+                polled_hotspot_ch = Some(ch);
+            }
+        }
+        if let Some(ch) = therm_map.vram_junc {
+            if (s.valid_mask & ht::VALID_TEMP_MEM) == 0 && ch < 32 {
+                therm_need_mask |= 1u32 << ch;
+            }
+        }
+        if therm_need_mask != 0 {
             match self.scratch_subdev_control_status(
                 ht::CMD_THERMAL_CHANNEL_GET_STATUS,
                 ht::LEN_THERMAL_CHANNEL_GET_STATUS,
                 |buf| {
-                    let _ = ht::encode_thermal_channel_status_mask_req(buf, therm_mask);
+                    let _ = ht::encode_thermal_channel_status_mask_req(buf, therm_need_mask);
                 },
             ) {
                 Ok(rsp) => {
                     let _ = ht::decode_thermal_channels_status(rsp, therm_map, s);
+                    let hotspot_unpopulated = match polled_hotspot_ch {
+                        Some(ch) if (s.valid_mask & ht::VALID_TEMP_HOTSPOT) == 0 => {
+                            ht::is_thermal_channel_unpopulated(rsp, ch)
+                        }
+                        _ => false,
+                    };
+                    if polled_hotspot_ch.is_some() {
+                        if (s.valid_mask & ht::VALID_TEMP_HOTSPOT) != 0 {
+                            self.hwmon_hotspot_dead_streak = 0;
+                        } else if hotspot_unpopulated {
+                            self.hwmon_hotspot_dead_streak =
+                                self.hwmon_hotspot_dead_streak.saturating_add(1);
+                            if self.hwmon_hotspot_dead_streak >= 2 {
+                                self.hwmon_therm_valid_bits &= !(1u8 << 1);
+                            }
+                        }
+                    }
                 }
                 Err(SubdevCtrlErr::Transport) => return,
                 Err(_) => {}
@@ -4371,10 +4417,16 @@ impl Ga10xGpu {
         }
         let mut pmgr_pin_snap = nv_rs_core::gpu::hwmon_12vhpwr::PinTelemetrySnapshot::default();
         let mut pmgr_pin_acq_ns = 0u64;
-        if self.hwmon_disc.pwr_mon_state == ht::PROBE_READY && self.hwmon_pwr_mask != 0 {
+        let pwr_rails = self.hwmon_pwr_rails;
+        let poll_shunts = pin_mode != 0
+            && !pwr_rails.is_empty()
+            && !self.hwmon_pin_channels_reserved_for_i2c(pin_mode);
+        let need_power = (s.valid_mask & ht::VALID_POWER) == 0;
+        if self.hwmon_disc.pwr_mon_state == ht::PROBE_READY
+            && self.hwmon_pwr_mask != 0
+            && (need_power || poll_shunts)
+        {
             let mask = self.hwmon_pwr_mask;
-            let pwr_rails = self.hwmon_pwr_rails;
-            let poll_shunts = pin_mode != 0 && !pwr_rails.is_empty();
             if poll_shunts {
                 // Bound shunt age from the status request. A slow reply can
                 // consume the entire pin lifetime before we decode it.
@@ -4406,7 +4458,9 @@ impl Ga10xGpu {
         }
         let mut dedicated_applied = false;
         'post_pmgr: {
-            if self.hwmon_disc.pwr_pol_limit_state == ht::PROBE_READY {
+            if self.hwmon_disc.pwr_pol_limit_state == ht::PROBE_READY
+                && (s.valid_mask & ht::VALID_POWER_CAP) == 0
+            {
                 let idx = self.hwmon_pwr_policy_idx;
                 match self.scratch_subdev_control_status(
                     ht::CMD_PMGR_PWR_POLICY_LIMIT_GET,
@@ -4425,61 +4479,71 @@ impl Ga10xGpu {
                     Err(_) => {}
                 }
             }
-            match self.scratch_subdev_control_status(
-                ht::CMD_CLK_GET_INFO_V2,
-                ht::LEN_CLK_GET_INFO_V2,
-                |buf| {
-                    let _ = ht::encode_clk_get_info_v2_req(buf);
-                },
-            ) {
-                Ok(rsp) => {
-                    let (gpc, mem) = ht::decode_clk_get_info_v2(rsp);
-                    if let Some(m) = gpc {
-                        s.gpc_mhz = m;
-                        s.valid_mask |= ht::VALID_GPC_CLK;
+            if (s.valid_mask & (ht::VALID_GPC_CLK | ht::VALID_MEM_CLK))
+                != (ht::VALID_GPC_CLK | ht::VALID_MEM_CLK)
+            {
+                match self.scratch_subdev_control_status(
+                    ht::CMD_CLK_GET_INFO_V2,
+                    ht::LEN_CLK_GET_INFO_V2,
+                    |buf| {
+                        let _ = ht::encode_clk_get_info_v2_req(buf);
+                    },
+                ) {
+                    Ok(rsp) => {
+                        let (gpc, mem) = ht::decode_clk_get_info_v2(rsp);
+                        if let Some(m) = gpc {
+                            s.gpc_mhz = m;
+                            s.valid_mask |= ht::VALID_GPC_CLK;
+                        }
+                        if let Some(m) = mem {
+                            s.mem_mhz = m;
+                            s.valid_mask |= ht::VALID_MEM_CLK;
+                        }
                     }
-                    if let Some(m) = mem {
-                        s.mem_mhz = m;
-                        s.valid_mask |= ht::VALID_MEM_CLK;
-                    }
+                    Err(SubdevCtrlErr::Transport) => break 'post_pmgr,
+                    Err(_) => {}
                 }
-                Err(SubdevCtrlErr::Transport) => break 'post_pmgr,
-                Err(_) => {}
             }
-            match self.scratch_subdev_control_status(
-                ht::CMD_PERF_GET_UTILIZATION_V2,
-                ht::LEN_PERF_GET_UTILIZATION_V2,
-                |buf| {
-                    let _ = ht::encode_perf_util_v2_req(buf);
-                },
-            ) {
-                Ok(rsp) => {
-                    let (gpu, mem) = ht::decode_perf_util_v2(rsp);
-                    if let Some(p) = gpu {
-                        s.gpu_util_pct = p;
-                        s.valid_mask |= ht::VALID_GPU_UTIL;
+            if (s.valid_mask & (ht::VALID_GPU_UTIL | ht::VALID_MEM_UTIL))
+                != (ht::VALID_GPU_UTIL | ht::VALID_MEM_UTIL)
+            {
+                match self.scratch_subdev_control_status(
+                    ht::CMD_PERF_GET_UTILIZATION_V2,
+                    ht::LEN_PERF_GET_UTILIZATION_V2,
+                    |buf| {
+                        let _ = ht::encode_perf_util_v2_req(buf);
+                    },
+                ) {
+                    Ok(rsp) => {
+                        let (gpu, mem) = ht::decode_perf_util_v2(rsp);
+                        if let Some(p) = gpu {
+                            s.gpu_util_pct = p;
+                            s.valid_mask |= ht::VALID_GPU_UTIL;
+                        }
+                        if let Some(p) = mem {
+                            s.mem_util_pct = p;
+                            s.valid_mask |= ht::VALID_MEM_UTIL;
+                        }
                     }
-                    if let Some(p) = mem {
-                        s.mem_util_pct = p;
-                        s.valid_mask |= ht::VALID_MEM_UTIL;
-                    }
+                    Err(SubdevCtrlErr::Transport) => break 'post_pmgr,
+                    Err(_) => {}
                 }
-                Err(SubdevCtrlErr::Transport) => break 'post_pmgr,
-                Err(_) => {}
             }
-            match self.scratch_subdev_control_status(
-                ht::CMD_PERF_GET_CURRENT_PSTATE,
-                ht::LEN_PERF_GET_CURRENT_PSTATE,
-                |_| {},
-            ) {
-                Ok(rsp) => {
-                    if let Some(ps) = ht::decode_current_pstate(rsp) {
-                        s.pstate = ps;
-                        s.valid_mask |= ht::VALID_PSTATE;
+            if (s.valid_mask & ht::VALID_PSTATE) == 0 {
+                match self.scratch_subdev_control_status(
+                    ht::CMD_PERF_GET_CURRENT_PSTATE,
+                    ht::LEN_PERF_GET_CURRENT_PSTATE,
+                    |_| {},
+                ) {
+                    Ok(rsp) => {
+                        if let Some(ps) = ht::decode_current_pstate(rsp) {
+                            s.pstate = ps;
+                            s.valid_mask |= ht::VALID_PSTATE;
+                        }
                     }
+                    Err(SubdevCtrlErr::Transport) => break 'post_pmgr,
+                    Err(_) => {}
                 }
-                Err(SubdevCtrlErr::Transport) => break 'post_pmgr,
-                Err(_) => {}
             }
             if let Some(rails) = self.hwmon_volt_rails() {
                 match self.scratch_subdev_control_status(
@@ -9023,6 +9087,77 @@ mod tests {
             assert_eq!(gsp.test_cmdq_writes(), 2);
             assert_eq!(gsp.rpc_timeouts(), 1);
         });
+    }
+
+    #[test]
+    fn hwmon_poll_retires_unpopulated_hotspot_channel_after_two_sentinels() {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        let h = RM_CONTROL_HEADER_BYTES;
+        let mut thermal = std::vec![0u8; h + ht::LEN_THERMAL_CHANNEL_GET_STATUS];
+        fw::wr32(&mut thermal, h + 4, (1 << 0) | (1 << 1) | (1 << 2)).unwrap();
+        fw::wr32(&mut thermal, h + 0x28 + 4, 0xff00).unwrap();
+        fw::wr32(&mut thermal, h + 0x28 + 0x38 + 4, 54 << 8).unwrap();
+        fw::wr32(&mut thermal, h + 0x28 + 2 * 0x38 + 4, 61 << 8).unwrap();
+
+        ga10x_gsp::with_test_rm_replies(
+            &[
+                (function::GSP_RM_CONTROL, &thermal),
+                (function::GSP_RM_CONTROL, &thermal),
+            ],
+            |gsp| {
+                let id = 0x0007_0a03;
+                with_test_control_gpu(id, gsp, || {
+                    let g = get(id).unwrap();
+                    g.hwmon_disc = settled_hwmon_discovery();
+                    g.record_hwmon_therm_map(ht::ThermalChannelMap {
+                        gpu_edge: Some(1),
+                        gpu_hotspot: Some(0),
+                        vram_junc: Some(2),
+                    });
+
+                    let rusd_mask = ht::VALID_TEMP
+                        | ht::VALID_TEMP_MEM
+                        | ht::VALID_POWER
+                        | ht::VALID_POWER_CAP
+                        | ht::VALID_GPC_CLK
+                        | ht::VALID_MEM_CLK
+                        | ht::VALID_GPU_UTIL
+                        | ht::VALID_MEM_UTIL
+                        | ht::VALID_PSTATE;
+
+                    let mut s1 = ht::HwmonSample {
+                        valid_mask: rusd_mask,
+                        ..Default::default()
+                    };
+                    g.poll_hwmon_live_with(&mut s1, 0, ga10x_gsp::now_ns);
+                    assert_eq!(g.hwmon_hotspot_dead_streak, 1);
+                    assert_eq!(g.hwmon_therm_map().gpu_hotspot, Some(0));
+
+                    let mut s2 = ht::HwmonSample {
+                        valid_mask: rusd_mask,
+                        ..Default::default()
+                    };
+                    g.poll_hwmon_live_with(&mut s2, 0, ga10x_gsp::now_ns);
+                    assert_eq!(g.hwmon_hotspot_dead_streak, 2);
+                    assert_eq!(
+                        g.hwmon_therm_map(),
+                        ht::ThermalChannelMap {
+                            gpu_edge: Some(1),
+                            gpu_hotspot: None,
+                            vram_junc: Some(2),
+                        }
+                    );
+
+                    // Next poll skips `0x2080_853b` completely when RUSD already gave edge and VRAM.
+                    let mut s3 = ht::HwmonSample {
+                        valid_mask: rusd_mask,
+                        ..Default::default()
+                    };
+                    g.poll_hwmon_live_with(&mut s3, 0, ga10x_gsp::now_ns);
+                });
+                assert_eq!(gsp.test_cmdq_writes(), 2);
+            },
+        );
     }
 
     /// The boot step that reads the static info decides whether GR information may be shared between clients: on a

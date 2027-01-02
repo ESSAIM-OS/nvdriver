@@ -943,6 +943,28 @@ pub(crate) unsafe fn ga10x_rusd_hwmon_sample(
     }
 }
 
+/// R580 shadow RUSD hwmon sample (`gsp_route::rusd_hwmon_sample_with_gap`), empty without the RM API node.
+/// The caller holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_rusd_hwmon_sample_r580(
+    g: &mut crate::ga10x::Ga10xGpu,
+    hwmon_poll_ms: u32,
+) -> nv_rs_core::gpu::hwmon_telemetry::HwmonSample {
+    // SAFETY: caller holds `nv_rs_rmapi_lock` and guarantees `RMAPI_NODE_PTR` points to the live `Node` while non-null.
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return nv_rs_core::gpu::hwmon_telemetry::HwmonSample::default();
+        }
+        crate::gsp_route::rusd_hwmon_sample_with_gap(
+            &mut *node_ptr,
+            &mut KernelOs,
+            g,
+            hwmon_poll_ms,
+        )
+    }
+}
+
 /// Host CPU-RM handler for `0x0000_013b` (`NV0000_CTRL_CMD_SYSTEM_NVPCF_GET_POWER_MODE_INFO`)
 /// backed by ACPI `\_SB.NPCF._DSM` when present on laptop platforms.
 #[cfg(not(nv_rs_edu_guest))]
@@ -3604,6 +3626,9 @@ pub(crate) unsafe fn drain_pending_gpu_nice_sync() {
 
 #[cfg(not(nv_rs_edu_guest))]
 fn sync_gpu_nice_interleave_fallbacks(node: &mut Node) {
+    if node.gpu_nice.active_tsg_count() == 0 {
+        return;
+    }
     let channels = &node.classes.channels;
     node.gpu_nice
         .sync_interleave_fallbacks(|client, handle, gpu| {
@@ -3619,6 +3644,10 @@ fn sync_gpu_nice_interleave_fallbacks(node: &mut Node) {
 #[inline(never)]
 pub(crate) fn drain_gpu_nice_sync_node(node: &mut Node) {
     use nv_rs_core::gpu_nice::{PreemptSyncOutcome, SchedSyncOutcome};
+    if !node.gpu_nice.has_dirty_tsgs() {
+        sync_gpu_nice_interleave_fallbacks(node);
+        return;
+    }
     let mut cursor = node.gpu_nice.drain_cursor();
     let mut remaining = nv_rs_core::gpu_nice::MAX_TRACKED_TSGS;
     let mut timed_out_gpus = [0u32; nv_rs_core::rmapi::client::MAX_GPUS];
@@ -20766,6 +20795,7 @@ pub unsafe extern "C" fn nv_rs_gpu_nice_set_mining_mode(
     mining_mode: i32,
     drain: bool,
 ) -> i32 {
+    // SAFETY: `nv_rs_rmapi_lock` is held and `valid(node)` verifies `node` points to an initialized `Node`.
     unsafe {
         if !valid(node) {
             return EINVAL;
@@ -20774,6 +20804,41 @@ pub unsafe extern "C" fn nv_rs_gpu_nice_set_mining_mode(
         if mining_mode >= 0 {
             cfg.mining_mode = mining_mode != 0;
         }
+        (&mut *node).gpu_nice.set_config(cfg);
+        #[cfg(not(nv_rs_edu_guest))]
+        if drain {
+            drain_gpu_nice_sync(node);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = drain;
+        0
+    }
+}
+
+/// Updates the dedicated GPU mining compute scheduler timeslice in microseconds (`1024..=262144`).
+///
+/// # Safety
+/// `node` was initialized; caller holds `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_nice_set_mining_timeslice(
+    node: *mut Node,
+    timeslice_us: u32,
+    drain: bool,
+) -> i32 {
+    // SAFETY: `nv_rs_rmapi_lock` is held and `valid(node)` verifies `node` points to an initialized `Node`.
+    unsafe {
+        if !valid(node) {
+            return EINVAL;
+        }
+        let ts = u64::from(timeslice_us);
+        if !(nv_rs_core::gpu_nice::MINING_TIMESLICE_MIN_US
+            ..=nv_rs_core::gpu_nice::MINING_TIMESLICE_MAX_US)
+            .contains(&ts)
+        {
+            return EINVAL;
+        }
+        let mut cfg = (&*node).gpu_nice.config();
+        cfg.mining_timeslice_us = ts;
         (&mut *node).gpu_nice.set_config(cfg);
         #[cfg(not(nv_rs_edu_guest))]
         if drain {

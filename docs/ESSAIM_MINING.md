@@ -1,4 +1,4 @@
-# Essaim OS Low-Power & Mining Guide (`ESSAIM-OS/nvdriver` `0.5.1`)
+# Essaim OS Low-Power & Mining Guide (`ESSAIM-OS/nvdriver` `0.5.2`)
 
 > [!IMPORTANT]
 > **Unofficial Third-Party Open-Source Kernel Driver**
@@ -21,8 +21,8 @@ flowchart TD
         Sysfs["Headless Sysfs & hwmon<br/>(/sys/module/nvidia_rs, /sys/class/hwmon)"]
     end
 
-    subgraph Kernel["ESSAIM-OS/nvdriver 0.5.1 — nvidia_rs.ko (#![no_std] Rust + C Shim)"]
-        Sched["mining_mode=1 Compute Scheduler<br/>WFI Preemption (0x2080_1210)<br/>Realtime HIGH · 16 ms TSG (0xa06c_0103)<br/>Zero 4 Hz rmapi_lock Polling"]
+    subgraph Kernel["ESSAIM-OS/nvdriver 0.5.2 — nvidia_rs.ko (#![no_std] Rust + C Shim)"]
+        Sched["mining_mode=1 Compute Scheduler<br/>WFI Preemption (0x2080_1210)<br/>Realtime HIGH · 64 ms TSG (0xa06c_0103)<br/>Zero 4 Hz rmapi_lock Polling"]
         R620["R620 <-> R580 RM Translator<br/>Fan Speed/Curve: 0x2080_8530 / 0x2080_c531<br/>Power Limit: 0x2080_a61a / 0x2080_e61b<br/>VRAM Thermal: 0x2080_853a"]
         Power["Clock, V/F & Link Governor<br/>0x2080_e0af GPCCLK & GDDR7 MCLK Lock<br/>0x2080_d031 Core/Mem VF Offset<br/>Live PCIe Gen1-Gen5 Retrain · 2 s P8 Idle"]
         PCI["Headless Companion PCI PM<br/>HDMI Audio / USB-C -> D3hot<br/>PCIe ASPM L1 + CLKPM"]
@@ -45,19 +45,21 @@ flowchart TD
     PCI --> Hardware
 ```
 
-### Key `0.5.1` Engineering Advantages for Compute & Mining
+### Key `0.5.2` Engineering Advantages for Compute & Mining
 
-1. **Zero-Jitter `WFI` Compute Scheduler (`mining_mode=1`):**
+1. **Zero-Jitter `WFI` Compute Scheduler (`mining_mode=1`, `mining_timeslice_us=65536`):**
    - Stock `nvidia.ko` defaults compute channels to `CILP` (Compute Instruction-Level Preemption), periodically trapping SMs and causing `2–4 TH/s` downward spikes on high-throughput compute kernels, while desktop-oriented TSGs cycle on `1 ms` (`1 024 µs`) timeslices.
-   - With `mining_mode=1` (enabled by default on hardware builds), `nvidia_rs.ko` rewrites `NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE` (`0x2080_1210`) to `WFI` (Wait-For-Idle), schedules compute TSGs as `Realtime` class with `HIGH` runlist interleave and `16 ms` (`16 384 µs`) timeslices (`0xa06c_0103`), cancels the `4 Hz` (`250 ms`) `gpu_nice` `rmapi_lock` background workqueue, and demotes `UVM open` log lines to `pr_debug` so multi-process monitors never spam `dmesg`.
-2. **Headless Companion PCI `D3hot` & ASPM L1:**
+   - With `mining_mode=1` (enabled by default on hardware builds), `nvidia_rs.ko` rewrites `NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE` (`0x2080_1210`) to `WFI` (Wait-For-Idle), schedules compute TSGs as `Realtime` class with `HIGH` runlist interleave and `64 ms` (`65 536 µs`) timeslices (`0xa06c_0103`), skips redundant `SET_INTERLEAVE_LEVEL` RPCs, cancels the `4 Hz` (`250 ms`) `gpu_nice` `rmapi_lock` background workqueue, and demotes `UVM open` log lines to `pr_debug` so multi-process monitors never spam `dmesg`.
+2. **Zero-RPC R580/R620 Shadow RUSD Telemetry (`0x00de` + `SD-essaim-2`) & Blackwell Hotspot Guard:**
+   - Subscribes the `500 ms` GSP-RM shared-DMA RUSD shadow buffer (`0x00de`) and tracks non-zero live blocks across arbitrary polling intervals (`RusdShadowFreshness`), dropping 5 s+ monitor refreshes from `7` GSP RPCs (`~7.0 ms`) down to `2` RPCs (`1.3–2.2 ms`, `-71 %`) while cleanly retiring unpopulated Blackwell `RTX 50xx` `temp2_input` hotspot channels (`>= 250 °C` sentinel -> `-ENODATA`).
+3. **Headless Companion PCI `D3hot`, ASPM L1 (`mining_aspm_l1=2`), PCIe Relaxed Ordering & `256 MB` WB Pool:**
    - Discrete GPUs expose sibling PCI functions on `fn 1..7` (`0x0403` HDMI Audio, `0x0c03` USB xHCI, `0x0c80` UCSI USB-C). Without an audio daemon (`snd_hda_intel` unbound or idle), stock headless rigs frequently leave function `.1` stuck in `D0`, preventing deep PCIe package power states.
    - `nvidia_rs.ko` enables `PCIE_LINK_STATE_L1 | PCIE_LINK_STATE_CLKPM` on function `.0` and transitions unbound/idle companion NVIDIA PCI functions on the same slot into `PCI_D3hot` whenever `mining_mode=1` (restoring `PCI_D0` automatically on `mining_mode=0` or module unload).
-3. **Native R620 (`620.70.x`) Userspace Controls on Proven R580 GSP-RM:**
+4. **Native R620 (`620.70.x`) Userspace Controls on Proven R580 GSP-RM:**
    - Translates R620/R595 `NV2080_CTRL_CMD_FAN_COOLER_GET_CONTROL` (`0x2080_8530`) and `SET_CONTROL` (`0x2080_c531`) payloads cleanly onto R580 GSP-RM so `nvmlDeviceSetFanSpeed_v2` and `nvmlDeviceSetDefaultFanSpeed_v2` work out of the box, while mirroring `0x2080_852f` (`FAN_COOLER_GET_STATUS`) directly into `/sys/class/hwmon` `pwm1` and `fan1_input`.
    - Translates `PMGR_PWR_POLICY_GET_CONTROL` (`0x2080_a61a`) and `SET_CONTROL` (`0x2080_e61b`, both `13 840 B` and `13 876 B` R620 layouts) so `nvidia-smi -pl <watts>` works seamlessly.
    - Translates `THERMAL_CHANNEL_GET_INFO` (`0x2080_853a`) to expose GDDR6X/GDDR7 VRAM junction sensors.
-4. **32 % Smaller Kernel Module Footprint:**
+5. **32 % Smaller Kernel Module Footprint:**
    - `nvidia_rs.ko` unifies RMAPI, UVM, GSP-RM RPC routing, and `hwmon` into a `14.9 MB` `#![no_std]` module (compared to `22.1 MB` for stock `nvidia.ko` + `nvidia-uvm.ko`), verified across Linux `6.1` through `6.19+` without requiring `CONFIG_RUST` in the host kernel.
 
 ---
@@ -76,7 +78,7 @@ flowchart TD
 ```sh
 git clone https://github.com/ESSAIM-OS/nvdriver.git
 cd nvdriver
-git checkout v0.5.1
+git checkout v0.5.2
 
 # Compile nvidia_rs.ko + companion modules and run the kernel ABI hygiene gate
 make modules
@@ -87,7 +89,7 @@ make modules
 AUTOLOAD=1 AUTO_TUNE=0 LOAD_DESKTOP_KMS=0 ./install.sh
 ```
 
-### Option B — Debian / Ubuntu DKMS Package (`nvdriver-dkms_0.5.1-1`)
+### Option B — Debian / Ubuntu DKMS Package (`nvdriver-dkms_0.5.2-1`)
 
 Builds an isolated `.deb` package that automatically recompiles `nvidia_rs.ko` across kernel upgrades:
 
@@ -97,7 +99,7 @@ BUILD_DIR="$(mktemp -d)" && : "${BUILD_DIR:?mktemp -d failed}" &&
   cp -a Makefile utils.mk version.mk Cargo.toml Cargo.lock rust-toolchain.toml dkms.conf install.sh src kernel-open tools "$BUILD_DIR/src/" &&
   cp -a packaging/debian "$BUILD_DIR/src/debian" &&
   (cd "$BUILD_DIR/src" && dpkg-buildpackage -b -us -uc) &&
-  sudo dpkg -i "$BUILD_DIR"/nvdriver-dkms_0.5.1-1_*.deb &&
+  sudo dpkg -i "$BUILD_DIR"/nvdriver-dkms_0.5.2-1_*.deb &&
   rm -rf "$BUILD_DIR"
 ```
 

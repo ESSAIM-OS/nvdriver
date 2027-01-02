@@ -178,6 +178,12 @@ static void nv_rs_pci_rmapi_release(void *cookie)
 }
 static struct pci_driver nv_rs_driver;
 
+#ifdef NV_RS_PCI_TEST_EDU
+static int mining_aspm_l1 = 0;
+#else
+static int mining_aspm_l1 = 0;
+#endif
+
 static bool nv_rs_is_companion_pci_class(u32 class_code)
 {
     u32 base_sub = (class_code >> 8) & 0xffffu;
@@ -189,12 +195,22 @@ static bool nv_rs_is_companion_pci_class(u32 class_code)
 static void nv_rs_pci_companion_pm_apply(struct pci_dev *gpu_pdev, bool enable)
 {
     unsigned int domain, bus, slot, fn;
+    int aspm_mode = READ_ONCE(mining_aspm_l1);
 
     if (!gpu_pdev || !gpu_pdev->bus || PCI_FUNC(gpu_pdev->devfn) != 0)
         return;
 #if defined(CONFIG_PCIEASPM)
-    if (enable)
-        pci_enable_link_state(gpu_pdev, PCIE_LINK_STATE_L1 | PCIE_LINK_STATE_CLKPM);
+    /* Stock divergence SD-essaim-1: keep active compute function .0 out of ASPM L1/CLKPM
+     * by default (`mining_aspm_l1=0`), allow explicit opt-in (`1`), or actively clear
+     * BIOS-enabled L1/L0s/CLKPM on active GPUs (`2`), while still D3hot-parking .1..7. */
+    if (enable) {
+        if (aspm_mode == 1)
+            pci_enable_link_state(gpu_pdev, PCIE_LINK_STATE_L1 | PCIE_LINK_STATE_CLKPM);
+        else if (aspm_mode == 2)
+            pci_disable_link_state(gpu_pdev,
+                                   PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_L1 |
+                                   PCIE_LINK_STATE_CLKPM);
+    }
 #endif
     domain = (unsigned int)pci_domain_nr(gpu_pdev->bus);
     bus = (unsigned int)gpu_pdev->bus->number;
@@ -230,6 +246,31 @@ void nv_rs_pci_sync_companion_pm(bool enable)
             nv_rs_pci_companion_pm_apply(pdev, enable);
     }
 }
+
+static int nv_rs_mining_aspm_l1_param_set(const char *val, const struct kernel_param *kp)
+{
+    int v = 0;
+    int rc = kstrtoint(val, 0, &v);
+
+    if (rc)
+        return rc;
+    if (v < 0 || v > 2)
+        return -EINVAL;
+    WRITE_ONCE(*(int *)kp->arg, v);
+#ifndef NV_RS_PCI_TEST_EDU
+    nv_rs_pci_sync_companion_pm(nv_rs_mining_mode());
+#endif
+    return 0;
+}
+
+static const struct kernel_param_ops nv_rs_mining_aspm_l1_param_ops = {
+    .set = nv_rs_mining_aspm_l1_param_set,
+    .get = param_get_int,
+};
+
+module_param_cb(mining_aspm_l1, &nv_rs_mining_aspm_l1_param_ops, &mining_aspm_l1, 0644);
+MODULE_PARM_DESC(mining_aspm_l1,
+                 "PCIe ASPM policy on GPU function .0 when mining_mode=1 (0=leave ASPM off/BIOS default, 1=force L1+CLKPM, 2=actively disable L0s/L1/CLKPM while active; companion .1..7 D3hot unchanged)");
 
 #ifdef CONFIG_PCI_IOV
 static struct workqueue_struct *nv_rs_sriov_wq;

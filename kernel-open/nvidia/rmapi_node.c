@@ -277,6 +277,7 @@ struct nv_rs_gpu_nice_row {
 extern int nv_rs_gpu_nice_set_policy(void *node, int auto_nice, int desktop_boost,
                                      int preempt_policy, bool drain);
 extern int nv_rs_gpu_nice_set_mining_mode(void *node, int mining_mode, bool drain);
+extern int nv_rs_gpu_nice_set_mining_timeslice(void *node, u32 timeslice_us, bool drain);
 extern void nv_rs_gpu_nice_get_policy(void *node, u32 *auto_out, u32 *desktop_out, u32 *preempt_out,
                                       u32 *pids_out, u32 *tsgs_out);
 extern void nv_rs_gpu_nice_refresh_fallbacks(void *node);
@@ -614,6 +615,14 @@ static int mining_mode = 0;
 #else
 static int mining_mode = 1;
 #endif
+static unsigned int mining_timeslice_us = 16384;
+static atomic64_t nv_rs_gpu_nice_param_gen = ATOMIC64_INIT(1);
+static u64 nv_rs_gpu_nice_applied_gen;
+
+static inline void nv_rs_gpu_nice_bump_param_gen(void)
+{
+    atomic64_inc(&nv_rs_gpu_nice_param_gen);
+}
 
 bool nv_rs_mining_mode(void)
 {
@@ -622,8 +631,16 @@ bool nv_rs_mining_mode(void)
 
 static void nv_rs_gpu_nice_apply_params_locked(bool drain)
 {
+    u64 gen;
+
     if (!nv_rs_rmapi_state)
         return;
+    gen = (u64)atomic64_read(&nv_rs_gpu_nice_param_gen);
+    if (!drain && nv_rs_gpu_nice_applied_gen == gen)
+        return;
+    (void)nv_rs_gpu_nice_set_mining_timeslice(nv_rs_rmapi_state,
+                                              READ_ONCE(mining_timeslice_us),
+                                              false);
     (void)nv_rs_gpu_nice_set_mining_mode(nv_rs_rmapi_state,
                                          READ_ONCE(mining_mode) ? 1 : 0,
                                          false);
@@ -632,6 +649,7 @@ static void nv_rs_gpu_nice_apply_params_locked(bool drain)
                                     READ_ONCE(gpu_desktop_boost) ? 1 : 0,
                                     -1,
                                     drain);
+    nv_rs_gpu_nice_applied_gen = gen;
 }
 
 static void nv_rs_gpu_nice_schedule_if_active(bool has_tracked)
@@ -660,6 +678,7 @@ static int nv_rs_gpu_nice_param_set(const char *val, const struct kernel_param *
         if (nv_rs_rmapi_lock_acquire_interruptible())
             return -ERESTARTSYS;
         WRITE_ONCE(*(int *)kp->arg, v);
+        nv_rs_gpu_nice_bump_param_gen();
         if (nv_rs_rmapi_state && !atomic_read(&nv_rs_gpu_nice_stopping)) {
             nv_rs_gpu_nice_apply_params_locked(true);
             has_tracked = nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
@@ -668,6 +687,7 @@ static int nv_rs_gpu_nice_param_set(const char *val, const struct kernel_param *
         nv_rs_gpu_nice_schedule_if_active(has_tracked);
     } else {
         WRITE_ONCE(*(int *)kp->arg, v);
+        nv_rs_gpu_nice_bump_param_gen();
     }
     return 0;
 }
@@ -699,6 +719,7 @@ static int nv_rs_mining_mode_param_set(const char *val, const struct kernel_para
         if (nv_rs_rmapi_lock_acquire_interruptible())
             return -ERESTARTSYS;
         WRITE_ONCE(*(int *)kp->arg, v);
+        nv_rs_gpu_nice_bump_param_gen();
         if (nv_rs_rmapi_state && !atomic_read(&nv_rs_gpu_nice_stopping)) {
             nv_rs_gpu_nice_apply_params_locked(true);
             has_tracked = nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
@@ -710,6 +731,7 @@ static int nv_rs_mining_mode_param_set(const char *val, const struct kernel_para
             nv_rs_gpu_nice_schedule_if_active(has_tracked);
     } else {
         WRITE_ONCE(*(int *)kp->arg, v);
+        nv_rs_gpu_nice_bump_param_gen();
     }
 #ifndef NV_RS_PCI_TEST_EDU
     nv_rs_pci_sync_companion_pm(v != 0);
@@ -724,7 +746,40 @@ static const struct kernel_param_ops nv_rs_mining_mode_param_ops = {
 
 module_param_cb(mining_mode, &nv_rs_mining_mode_param_ops, &mining_mode, 0644);
 MODULE_PARM_DESC(mining_mode,
-                 "Dedicated GPU mining compute scheduler: WFI preemption, 16 ms HIGH TSG timeslices, 250 ms poller bypass, and companion PCI audio/USB-C D3hot power-gating (1=on default, 0=desktop scheduler)");
+                 "Dedicated GPU mining compute scheduler: WFI preemption, tunable HIGH TSG timeslices, 250 ms poller bypass, and companion PCI audio/USB-C D3hot power-gating (1=on default, 0=desktop scheduler)");
+
+static int nv_rs_mining_timeslice_param_set(const char *val, const struct kernel_param *kp)
+{
+    unsigned int v = 0;
+    int rc = kstrtouint(val, 0, &v);
+
+    if (rc)
+        return rc;
+    if (v < 1024u || v > 262144u)
+        return -EINVAL;
+    if (nv_rs_rmapi_state && !atomic_read(&nv_rs_gpu_nice_stopping)) {
+        if (nv_rs_rmapi_lock_acquire_interruptible())
+            return -ERESTARTSYS;
+        WRITE_ONCE(*(unsigned int *)kp->arg, v);
+        nv_rs_gpu_nice_bump_param_gen();
+        if (nv_rs_rmapi_state && !atomic_read(&nv_rs_gpu_nice_stopping))
+            nv_rs_gpu_nice_apply_params_locked(true);
+        mutex_unlock(&nv_rs_rmapi_lock);
+    } else {
+        WRITE_ONCE(*(unsigned int *)kp->arg, v);
+        nv_rs_gpu_nice_bump_param_gen();
+    }
+    return 0;
+}
+
+static const struct kernel_param_ops nv_rs_mining_timeslice_param_ops = {
+    .set = nv_rs_mining_timeslice_param_set,
+    .get = param_get_uint,
+};
+
+module_param_cb(mining_timeslice_us, &nv_rs_mining_timeslice_param_ops, &mining_timeslice_us, 0644);
+MODULE_PARM_DESC(mining_timeslice_us,
+                 "Compute TSG timeslice in microseconds when mining_mode=1 (1024..262144, default 16384)");
 
 /* Caller holds rcu_read_lock(). Returns a live thread in `leader`'s thread group,
  * or NULL when the entire thread group has exited (including unreaped zombies). */
@@ -2610,9 +2665,11 @@ static ssize_t nv_rs_proc_gpu_prio_write(struct file *file, const char __user *u
             return -ERESTARTSYS;
         if (strcmp(cmd, "auto") == 0) {
             WRITE_ONCE(gpu_nice_auto, (int)v);
+            nv_rs_gpu_nice_bump_param_gen();
             rc = nv_rs_gpu_nice_set_policy(nv_rs_rmapi_state, (int)v, -1, -1, true);
         } else if (strcmp(cmd, "desktop_boost") == 0) {
             WRITE_ONCE(gpu_desktop_boost, (int)v);
+            nv_rs_gpu_nice_bump_param_gen();
             rc = nv_rs_gpu_nice_set_policy(nv_rs_rmapi_state, -1, (int)v, -1, true);
         } else {
             rc = nv_rs_gpu_nice_set_policy(nv_rs_rmapi_state, -1, -1, (int)v, true);
@@ -13560,6 +13617,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     }
     {
         bool has_nice_tsgs = (request.command == 0x2a || request.command == 0x2b) &&
+                             READ_ONCE(mining_mode) == 0 &&
                              nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
         mutex_unlock(&nv_rs_rmapi_lock);
 #ifndef NV_RS_PCI_TEST_EDU
@@ -18330,6 +18388,9 @@ int nv_rs_rmapi_node_init(void)
         atomic_set(&nv_rs_gpu_nice_stopping, 0);
         spin_unlock_irqrestore(&nv_rs_gpu_nice_sched_lock, flags);
     }
+    (void)nv_rs_gpu_nice_set_mining_timeslice(state,
+                                              READ_ONCE(mining_timeslice_us),
+                                              false);
     (void)nv_rs_gpu_nice_set_mining_mode(state,
                                          mining_mode ? 1 : 0,
                                          false);
@@ -18338,6 +18399,7 @@ int nv_rs_rmapi_node_init(void)
                                     gpu_desktop_boost ? 1 : 0,
                                     1,
                                     false);
+    nv_rs_gpu_nice_applied_gen = (u64)atomic64_read(&nv_rs_gpu_nice_param_gen);
     {
         /* The chipset input of the host capabilities: the first host bridge the PCI core
          * lists (configuration ids only; nothing of a GPU is touched). */

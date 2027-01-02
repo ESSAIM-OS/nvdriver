@@ -2,7 +2,7 @@
 
 Name:           nvdriver-dkms
 # Bump Version and dkms.conf's PACKAGE_VERSION for any change to the DKMS build inputs.
-Version:        0.5.1
+Version:        0.5.2
 Release:        1%{?dist}
 Summary:        Open-source Rust Linux kernel driver for NVIDIA GPUs (DKMS)
 
@@ -566,6 +566,9 @@ fi
 %config(noreplace) %{_sysconfdir}/modprobe.d/nvdriver.conf
 
 %changelog
+* Sat Jan 02 2027 Essaim OS <noreply@essaimos.com> - 0.5.2-1
+- Subscribe R580 shadow RUSD (0x00de) with RusdShadowFreshness (-71% hwmon GSP RPCs), retire unpopulated Blackwell hotspot temp2_input, and tune 64 ms TSG / ASPM L1 / PCIe RO / 256 MB WB pool mining defaults.
+
 * Wed Dec 30 2026 Essaim OS <noreply@essaimos.com> - 0.5.1-1
 - Rebase the Essaim OS mining edition on nvdriver 0.5.0, with the power limit and fan controls of nvdriver PR #3325.
 

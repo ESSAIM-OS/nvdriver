@@ -4976,6 +4976,7 @@ Existing entries keep their original numbers.
   `HEAP_SIZE` and `HEAP_FREE`. Both use the non-polled sequence protocol (`gpushareddataWriteStart/Finish`). GSP-RM
   writes neither. On an idle 256 MiB BAR1 Turing board stock reports 2688 KiB of BAR1 in use.
 - **nvdriver:** on the GA10x GSP-RM route with a dynamic BAR1 window (`plan_gsp_dynamic_bar1`), BAR1 VA
+... [truncated for diff preview]
   `[0, static_end)` is a permanent 1:1 map of the bottom of VRAM (106 MiB on a GA102 with a 256 MiB BAR1: GSP-RM's
   reserved heap, the internal pool and an 8 MiB client prefix), which stock does not have. `0x1d`, `0x1f` and RUSD's
   `bar1AvailSize` are the aperture less stock's idle 2688 KiB less what the dynamic window maps (`0x1f` also less
@@ -5291,3 +5292,23 @@ Existing entries keep their original numbers.
 - **Suspect it when:** sustained prefill workloads on GP102 read ~1-2% slower than stock at the power cap, or before runtime wiring connects `gp10x_boost3_governor` to `gp107_pmu`.
 - **Code:** `src/nvidia/src/gpu/gp10x_boost3_governor.rs`.
 - **Status:** open (standalone core module; runtime wiring follows `#3845`).
+
+## Essaim mining PCIe ASPM & scheduler tuning
+
+### SD-essaim-1: Decoupled GPU `.0` ASPM L1/CLKPM from companion `.1..7` `D3hot` and exposed live `mining_timeslice_us`
+
+- **Stock:** Upstream `nvdriver` mining mode enables `PCIE_LINK_STATE_L1 | PCIE_LINK_STATE_CLKPM` unconditionally on GPU PCI function `.0` alongside `PCI_D3hot` for `.1..7` companions, and hardcodes `MINING_TIMESLICE_US = 16_384`.
+- **essaim-nvdriver:** `mining_aspm_l1` defaults to `0` (keeps `.1..7` in `PCI_D3hot` without forcing ASPM L1/CLKPM onto active GPU `.0`; `1` restores legacy `L1 | CLKPM`; `2` actively clears L0s/L1/CLKPM on active `.0` PCIe links). `mining_timeslice_us` (`1024..262144`, default `16384`) allows runtime TSG slice tuning without emitting redundant `SET_INTERLEAVE_LEVEL` RPCs, and `gpu_nice` sync checks use a parameter generation guard to skip redundant per-ioctl FFI synchronization.
+- **Why:** Active 24/7 compute GPUs behind chipset/root ports (`B850M`, `B650`) incur L1/CLKPM wake latency between submit/doorbell bursts if `.0` enters L1; decoupling `.0` ASPM preserves companion `D3hot` savings without link wake jitter.
+- **Suspect it when:** Idle power on an unused `mining_mode=1` card is slightly higher unless `mining_aspm_l1=1` is selected.
+- **Code:** `kernel-open/nvidia/pci_driver.c` (`nv_rs_pci_companion_pm_apply`, `mining_aspm_l1`), `kernel-open/nvidia/rmapi_node.c` (`mining_timeslice_us`, `nv_rs_gpu_nice_param_gen`), `src/nvidia/src/gpu_nice.rs`, `src/nvidia/kernel/{gsp_route.rs,gsp_bringup.rs,rmapi_node.rs}`.
+- **Status:** open (Essaim OS mining optimization).
+
+### SD-essaim-2: R580 shadow RUSD hwmon subscription with GPU PTIMER freshness and hotspot sentinel retirement
+
+- **Stock:** Upstream `nvdriver` subscribes hwmon RUSD polling only for `g.gmc()` releases, relies solely on host `read_ns` change intervals (rejecting callers slower than `2.5 s`), and retries unpopulated `255.0 C` (`0xff00`) hotspot thermal channels (`0x2080_853b`) on every poll.
+- **essaim-nvdriver:** Subscribes `rusd::hwmon_poll_mask()` on R580 GSP-RM (`rusd_link`), validates per-section freshness in shadow mode via GPU PTIMER nanosecond timestamps (`RusdShadowFreshness` / `sample_from_shadow_rusd`, bridging sparse `5 s` polling up to `SHADOW_MAX_GAP_NS` while still failing closed per section if PTIMER stalls or shows a stale pre-poll anchor), and retires the `gpu_hotspot` bit in `hwmon_therm_valid_bits` after two consecutive unpopulated `>= 250 C` replies (`is_thermal_channel_unpopulated`, `hwmon_hotspot_dead_streak`).
+- **Why:** Eliminates 5 of 7 synchronous GSP RPCs (`~6.97 ms` -> `~2.02 ms` per GPU on `essaim-agent` 5 s polls on RTX 5060/5050, leaving only `0x2080_a613` PMGR rails and `0x2080_b202` voltage) while maintaining fail-closed telemetry freshness and keeping RTX 50xx GPUs without hotspot sensors off the thermal RPC fallback.
+- **Suspect it when:** RUSD hwmon fields fall back to RPCs on sparse polls after a PTIMER jump/reset, or a GPU whose hotspot sensor dynamically recovers after two `>= 250 C` readings stops reporting `temp2_input` until reload/re-discovery.
+- **Code:** `src/nvidia/src/gpu/hwmon_telemetry.rs` (`RusdShadowFreshness`, `sample_from_shadow_rusd`, `is_thermal_channel_unpopulated`), `src/nvidia/kernel/gsp_route.rs` (`rusd_link`, `rusd_hwmon_sample_with_gap`), `src/nvidia/kernel/ga10x.rs` (`hwmon_hotspot_dead_streak`), comments `stock divergence SD-essaim-2`.
+- **Status:** open (Essaim OS mining optimization).

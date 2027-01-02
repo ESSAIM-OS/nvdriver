@@ -33,6 +33,10 @@ pub const PREEMPT_AMBIGUOUS_BACKOFF: u8 = 4;
 pub const DEFAULT_TIMESLICE_US: u64 = 1024;
 /// Dedicated mining compute TSG timeslice (`16 ms`), eliminating 1 ms runlist quantum churn.
 pub const MINING_TIMESLICE_US: u64 = 16_384;
+/// Minimum allowed `mining_timeslice_us` sysfs tuning bound (`1024 us`).
+pub const MINING_TIMESLICE_MIN_US: u64 = 1_024;
+/// Maximum allowed `mining_timeslice_us` sysfs tuning bound (`262144 us`).
+pub const MINING_TIMESLICE_MAX_US: u64 = 262_144;
 
 /// RM control command IDs verified against `ctrla06c.h`, `ctrla06fgpfifo.h`, and `ctrl2080gr.h`.
 pub const CMD_TSG_SET_TIMESLICE: u32 = 0xa06c_0103;
@@ -491,6 +495,30 @@ impl TsgSchedulePolicy {
             apply_non_default()
         }
     }
+
+    /// Splits a scheduling sync into independent `(interleave_now, timeslice_now)` GSP-RM controls
+    /// against `prev_applied` (or against GSP-RM's fresh-TSG hardware defaults when `initial` is true).
+    #[inline]
+    pub const fn split_hw_sched_updates(
+        self,
+        prev_applied: Option<Self>,
+        initial: bool,
+    ) -> (bool, bool) {
+        if initial {
+            (
+                (self.interleave as u32) != (Self::HW_DEFAULT_INTERLEAVE as u32),
+                self.timeslice_us != Self::HW_DEFAULT_TIMESLICE_US,
+            )
+        } else {
+            match prev_applied {
+                Some(prev) => (
+                    (prev.interleave as u32) != (self.interleave as u32),
+                    prev.timeslice_us != self.timeslice_us,
+                ),
+                None => (true, true),
+            }
+        }
+    }
 }
 
 /// Global runtime-tunable policy knobs.
@@ -500,6 +528,7 @@ pub struct GlobalPolicyConfig {
     pub desktop_boost: bool,
     pub preempt_policy: bool,
     pub mining_mode: bool,
+    pub mining_timeslice_us: u64,
 }
 
 impl GlobalPolicyConfig {
@@ -509,6 +538,21 @@ impl GlobalPolicyConfig {
             desktop_boost: true,
             preempt_policy: true,
             mining_mode: false,
+            mining_timeslice_us: MINING_TIMESLICE_US,
+        }
+    }
+
+    /// Returns a clamped `mining_timeslice_us` within `[MINING_TIMESLICE_MIN_US, MINING_TIMESLICE_MAX_US]`.
+    #[inline]
+    pub const fn effective_mining_timeslice_us(self) -> u64 {
+        if self.mining_timeslice_us == 0 {
+            MINING_TIMESLICE_US
+        } else if self.mining_timeslice_us < MINING_TIMESLICE_MIN_US {
+            MINING_TIMESLICE_MIN_US
+        } else if self.mining_timeslice_us > MINING_TIMESLICE_MAX_US {
+            MINING_TIMESLICE_MAX_US
+        } else {
+            self.mining_timeslice_us
         }
     }
 }
@@ -594,7 +638,7 @@ pub fn policy_for(
                 None => -19,
             }),
             interleave: InterleaveLevel::High,
-            timeslice_us: MINING_TIMESLICE_US,
+            timeslice_us: cfg.effective_mining_timeslice_us(),
             preempt_on_demote: false,
             gfx_preempt_mode: GfxPreemptMode::Wfi,
             compute_preempt_mode: ComputePreemptMode::Wfi,
@@ -2648,7 +2692,8 @@ impl GpuNiceTable {
             self.pids[pidx].uid = u;
         }
         let clamped = GpuNice::clamp(linux_nice).as_i8();
-        let mut meta_changed = self.pids[pidx].linux_nice != clamped;
+        let nice_delta = self.pids[pidx].linux_nice != clamped;
+        let mut meta_changed = !self.config.mining_mode && nice_delta;
         self.pids[pidx].linux_nice = clamped;
         if let Some(cap) = has_desktop_cap {
             if self.pids[pidx].has_desktop_cap != cap {
@@ -2666,7 +2711,13 @@ impl GpuNiceTable {
                 meta_changed = true;
             }
         }
-        if self.pids[pidx].is_desktop() != old_desktop {
+        if !meta_changed
+            && (self.pids[pidx].is_desktop() != old_desktop
+                || (nice_delta
+                    && self.config.mining_mode
+                    && (old_desktop
+                        || matches!(self.pids[pidx].override_val(), Some(ov) if ov.as_i32() >= 5))))
+        {
             meta_changed = true;
         }
         if !meta_changed {
@@ -2876,6 +2927,18 @@ impl GpuNiceTable {
             t += 1;
         }
         count
+    }
+
+    /// Returns `true` when any active TSG is marked dirty and needs hardware resync.
+    pub fn has_dirty_tsgs(&self) -> bool {
+        let mut t = 0usize;
+        while t < MAX_TRACKED_TSGS {
+            if self.tsgs[t].active && self.tsgs[t].needs_sync {
+                return true;
+            }
+            t += 1;
+        }
+        false
     }
 
     fn try_pop_sync_slot(
@@ -4122,6 +4185,7 @@ mod tests {
             desktop_boost: false,
             preempt_policy: true,
             mining_mode: false,
+            mining_timeslice_us: MINING_TIMESLICE_US,
         });
         let sync3 = tbl.pop_next_sync().unwrap();
         assert_eq!(sync3.policy.class, GpuPrioClass::Normal);
@@ -4514,6 +4578,7 @@ mod tests {
             desktop_boost: true,
             preempt_policy: false,
             mining_mode: false,
+            mining_timeslice_us: MINING_TIMESLICE_US,
         });
         let after_toggle = tbl.pop_next_sync().unwrap();
         assert!(!after_toggle.sched_now);
@@ -4835,6 +4900,7 @@ mod tests {
             desktop_boost: false,
             preempt_policy: true,
             mining_mode: false,
+            mining_timeslice_us: MINING_TIMESLICE_US,
         });
         let pol = tbl
             .register_tsg(
@@ -5635,6 +5701,7 @@ mod tests {
             desktop_boost: false,
             preempt_policy: true,
             mining_mode: false,
+            mining_timeslice_us: MINING_TIMESLICE_US,
         });
         let pol = tbl
             .register_tsg(
@@ -7116,5 +7183,16 @@ mod tests {
         let demoted = policy_for(0, false, true, GpuNice::new(10), EngineKind::Graphics, cfg);
         assert_eq!(demoted.interleave, InterleaveLevel::Low);
         assert_eq!(demoted.compute_preempt_mode, ComputePreemptMode::Cilp);
+
+        let pol16 = policy_for(0, false, true, None, EngineKind::Graphics, cfg);
+        assert_eq!(pol16.timeslice_us, MINING_TIMESLICE_US);
+        cfg.mining_timeslice_us = 65_536;
+        let pol65 = policy_for(0, false, true, None, EngineKind::Graphics, cfg);
+        assert_eq!(pol65.timeslice_us, 65_536);
+        assert_eq!(
+            pol65.split_hw_sched_updates(Some(pol16), false),
+            (false, true)
+        );
+        assert_eq!(pol65.split_hw_sched_updates(None, true), (true, true));
     }
 }

@@ -3213,7 +3213,8 @@ fn apply_tsg_policy_with_host<H: SequencerHost>(
     client: u32,
     tsg_handle: u32,
     policy: &nv_rs_core::gpu_nice::TsgSchedulePolicy,
-    sched_now: bool,
+    interleave_now: bool,
+    timeslice_now: bool,
     preempt_now: bool,
     preempt_wait: bool,
     mut note_err: impl FnMut(u32),
@@ -3224,7 +3225,7 @@ fn apply_tsg_policy_with_host<H: SequencerHost>(
 ) {
     use nv_rs_core::gpu_nice::{PreemptSyncOutcome, SchedSyncOutcome};
     let mut sched_outcome = SchedSyncOutcome::Applied;
-    if sched_now {
+    if interleave_now {
         let mut il = [0u8; 4];
         nv_rs_core::le::idx::put_u32(&mut il, 0, policy.interleave as u32);
         let r_il = engine.rm_control_staged(
@@ -3277,12 +3278,13 @@ fn apply_tsg_policy_with_host<H: SequencerHost>(
                 };
             }
         }
+    }
 
-        if sched_outcome == SchedSyncOutcome::Applied {
-            let mut ts = [0u8; 8];
-            nv_rs_core::le::idx::put_u64(&mut ts, 0, policy.timeslice_us);
-            let r_ts = engine.rm_control(
-                host,
+    if timeslice_now && sched_outcome == SchedSyncOutcome::Applied {
+        let mut ts = [0u8; 8];
+        nv_rs_core::le::idx::put_u64(&mut ts, 0, policy.timeslice_us);
+        let r_ts = engine.rm_control(
+            host,
                 cmdq,
                 msgq,
                 scratch,
@@ -3326,7 +3328,6 @@ fn apply_tsg_policy_with_host<H: SequencerHost>(
                     sched_outcome = SchedSyncOutcome::PartialUnknown;
                 }
             }
-        }
     }
 
     let mut preempt_outcome = PreemptSyncOutcome::Applied;
@@ -3390,6 +3391,7 @@ fn sync_initial_tsg_policy_with_host<H: SequencerHost>(
     on_err: impl FnMut(u32),
     record_outcome: impl FnOnce(nv_rs_core::gpu_nice::SchedSyncOutcome),
 ) -> nv_rs_core::gpu_nice::SchedSyncOutcome {
+    let (interleave_now, timeslice_now) = policy.split_hw_sched_updates(None, true);
     let sched_outcome = policy.apply_initial_hw_scheduling(|| {
         let (outcome, _, _) = apply_tsg_policy_with_host(
             engine,
@@ -3402,7 +3404,8 @@ fn sync_initial_tsg_policy_with_host<H: SequencerHost>(
             client,
             tsg_handle,
             &policy,
-            true,
+            interleave_now,
+            timeslice_now,
             false,
             false,
             on_err,
@@ -3454,7 +3457,8 @@ fn apply_tsg_policy_gsp_session(
     client: u32,
     tsg_handle: u32,
     policy: &nv_rs_core::gpu_nice::TsgSchedulePolicy,
-    sched_now: bool,
+    interleave_now: bool,
+    timeslice_now: bool,
     preempt_now: bool,
     preempt_wait: bool,
 ) -> (
@@ -3474,7 +3478,8 @@ fn apply_tsg_policy_gsp_session(
         client,
         tsg_handle,
         policy,
-        sched_now,
+        interleave_now,
+        timeslice_now,
         preempt_now,
         preempt_wait,
         |code| unsafe { nv_rs_bringup_note(pci, NOTE_GSP_GPU_NICE_ERR, code) },
@@ -3751,19 +3756,28 @@ pub(crate) fn apply_gpu_nice_sync(
             }
         }
     }
-    let (sched_outcome, preempt_outcome, timed_out) = if action.sched_now || action.preempt_now {
-        apply_tsg_policy_gsp_session(
-            &mut session.engine,
-            &mut host,
-            ws,
-            action.client,
-            action.handle,
-            &action.policy,
-            action.sched_now,
-            action.preempt_now,
-            action.preempt_wait,
-        )
+    let (interleave_now, timeslice_now) = if action.sched_now {
+        action
+            .policy
+            .split_hw_sched_updates(action.prev_applied_policy, false)
     } else {
+        (false, false)
+    };
+    let (sched_outcome, preempt_outcome, timed_out) =
+        if interleave_now || timeslice_now || action.preempt_now {
+            apply_tsg_policy_gsp_session(
+                &mut session.engine,
+                &mut host,
+                ws,
+                action.client,
+                action.handle,
+                &action.policy,
+                interleave_now,
+                timeslice_now,
+                action.preempt_now,
+                action.preempt_wait,
+            )
+        } else {
         (
             SchedSyncOutcome::Applied,
             PreemptSyncOutcome::Applied,

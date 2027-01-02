@@ -3510,7 +3510,7 @@ fn gsp_clock_lock_control(cmd: u32) -> bool {
 /// (e.g. LACT v0.9+/v0.10, NVAPI):
 /// - `NV2080_CTRL_CMD_CLK_CLK_VF_POINTS_{GET_INFO,GET_STATUS,GET_CONTROL,SET_CONTROL}`
 ///   (`0x2080_9070`, `0x2080_9071`, `0x2080_9072`, `0x2080_d073`)
-/// - `NV2080_CTRL_CMD_VOLT_VOLT_POLICIES_{GET_STATUS,GET_CONTROL,SET_CONTROL}` /
+/// - `NV2080_CTRL_CMD_VOLT_VOLT_POLICIES_{GET_CONTROL,SET_CONTROL,GET_STATUS,GET_CONTROL_V2,SET_CONTROL_V2}` /
 ///   client voltage rail controls (`0x2080_b217`, `0x2080_b218`, `0x2080_f219`).
 #[inline]
 fn gsp_vf_voltage_control(cmd: u32) -> bool {
@@ -6509,6 +6509,7 @@ fn sync_hwmon_from_gsp_reply(node: &mut Node, gpu_id: u32, cmd: u32, params: &[u
                     let fxp16 = rd(params, base + 0x18).min(0x1_0000);
                     let pwm_0_255 = ((u64::from(fxp16) * 255 + 0x8000) >> 16) as u32;
                     let fan_mask = 1u32 | if rpm > 0 { 2u32 } else { 0u32 };
+                    // SAFETY: `nv_rs_hwmon_update_fan` takes leaf `slot->sample_lock` only and never re-enters RM.
                     #[cfg(not(test))]
                     unsafe {
                         nv_rs_hwmon_update_fan(gpu_id, fan_mask, pwm_0_255.min(255), rpm);
@@ -11859,9 +11860,18 @@ fn sync_initial_tsg_policy_ga10x(
     object: u32,
     policy: nv_rs_core::gpu_nice::TsgSchedulePolicy,
 ) {
+    let (interleave_now, timeslice_now) = policy.split_hw_sched_updates(None, true);
     let sched_outcome = policy.apply_initial_hw_scheduling(|| {
-        let (outcome, _, _) =
-            apply_tsg_policy_ga10x(g, client, object, &policy, true, false, false);
+        let (outcome, _, _) = apply_tsg_policy_ga10x(
+            g,
+            client,
+            object,
+            &policy,
+            interleave_now,
+            timeslice_now,
+            false,
+            false,
+        );
         outcome
     });
     node.gpu_nice
@@ -11869,12 +11879,14 @@ fn sync_initial_tsg_policy_ga10x(
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn apply_tsg_policy_ga10x(
     g: &mut Ga10xGpu,
     client: u32,
     tsg_handle: u32,
     policy: &nv_rs_core::gpu_nice::TsgSchedulePolicy,
-    sched_now: bool,
+    interleave_now: bool,
+    timeslice_now: bool,
     preempt_now: bool,
     preempt_wait: bool,
 ) -> (
@@ -11885,8 +11897,9 @@ fn apply_tsg_policy_ga10x(
     use nv_rs_core::gpu_nice::{PreemptSyncOutcome, SchedSyncOutcome};
     let is_timeout = |r: Result<u32, i32>| matches!(r, Err(crate::ga10x_gsp::ETIMEDOUT) | Ok(0x65));
     let mut sched_outcome = SchedSyncOutcome::Applied;
-    if sched_now {
-        let mut il = (policy.interleave as u32).to_le_bytes();
+    if interleave_now {
+        let mut il = [0u8; 4];
+        nv_rs_core::le::idx::put_u32(&mut il, 0, policy.interleave as u32);
         let r_il = g.rm_control_staged(
             client,
             tsg_handle,
@@ -11914,35 +11927,37 @@ fn apply_tsg_policy_ga10x(
                 );
             }
             sched_outcome = outcome;
-        } else {
-            let mut ts = policy.timeslice_us.to_le_bytes();
-            let r_ts = g.rm_control(
-                client,
+        }
+    }
+    if timeslice_now && sched_outcome == SchedSyncOutcome::Applied {
+        let mut ts = [0u8; 8];
+        nv_rs_core::le::idx::put_u64(&mut ts, 0, policy.timeslice_us);
+        let r_ts = g.rm_control(
+            client,
+            tsg_handle,
+            nv_rs_core::gpu_nice::CMD_TSG_SET_TIMESLICE,
+            &mut ts,
+        );
+        if r_ts != Ok(0) {
+            trace(
+                b"gpu_nice SET_TIMESLICE err (tsg, status)\0",
                 tsg_handle,
-                nv_rs_core::gpu_nice::CMD_TSG_SET_TIMESLICE,
-                &mut ts,
+                err(r_ts),
+                0,
+                0,
             );
-            if r_ts != Ok(0) {
-                trace(
-                    b"gpu_nice SET_TIMESLICE err (tsg, status)\0",
-                    tsg_handle,
-                    err(r_ts),
-                    0,
-                    0,
+            if is_timeout(r_ts) {
+                return (
+                    SchedSyncOutcome::PartialUnknown,
+                    if preempt_now {
+                        PreemptSyncOutcome::Rejected
+                    } else {
+                        PreemptSyncOutcome::Applied
+                    },
+                    true,
                 );
-                if is_timeout(r_ts) {
-                    return (
-                        SchedSyncOutcome::PartialUnknown,
-                        if preempt_now {
-                            PreemptSyncOutcome::Rejected
-                        } else {
-                            PreemptSyncOutcome::Applied
-                        },
-                        true,
-                    );
-                }
-                sched_outcome = SchedSyncOutcome::PartialUnknown;
             }
+            sched_outcome = SchedSyncOutcome::PartialUnknown;
         }
     }
 
@@ -12010,17 +12025,26 @@ pub(crate) fn apply_gpu_nice_sync(
             false,
         );
     }
-    let (sched_outcome, preempt_outcome, timed_out) = if action.sched_now || action.preempt_now {
-        apply_tsg_policy_ga10x(
-            g,
-            action.client,
-            action.handle,
-            &action.policy,
-            action.sched_now,
-            action.preempt_now,
-            action.preempt_wait,
-        )
+    let (interleave_now, timeslice_now) = if action.sched_now {
+        action
+            .policy
+            .split_hw_sched_updates(action.prev_applied_policy, false)
     } else {
+        (false, false)
+    };
+    let (sched_outcome, preempt_outcome, timed_out) =
+        if interleave_now || timeslice_now || action.preempt_now {
+            apply_tsg_policy_ga10x(
+                g,
+                action.client,
+                action.handle,
+                &action.policy,
+                interleave_now,
+                timeslice_now,
+                action.preempt_now,
+                action.preempt_wait,
+            )
+        } else {
         (
             SchedSyncOutcome::Applied,
             PreemptSyncOutcome::Applied,
@@ -15935,10 +15959,12 @@ pub(crate) fn rusd_link(
     // waits for GSP-RM ([`rusd_hwmon_sample`]). This is the firmware collection
     // policy; the adapter's `hwmon_poll_ms` only sets how often the host reads the buffer, and its passive setting
     // does not withdraw the request. Values written for an earlier link are not served until they change.
-    if g.gmc() {
-        node.classes.rusd.add_kernel_mask(gpu, rusd::hwmon_poll_mask());
-    }
+    // Subscribe hwmon sections on both GMCAPI and R580 GSP-RM so R580 reads live
+    // temperature, VRAM junction, power, power limit, clocks, utilization and P-state
+    // out of the shadow RUSD page without issuing per-poll RPCs.
+    node.classes.rusd.add_kernel_mask(gpu, rusd::hwmon_poll_mask());
     g.rusd_fresh = nv_rs_core::gpu::hwmon_telemetry::RusdFreshness::new();
+    g.rusd_shadow_fresh.reset();
     // the hwmon adapter drops values it read in an earlier session, however fresh they are
     crate::ga10x::rusd_session_begin(gpu);
     // through `g`, which this path already holds: a lookup (`rusd_send`) would make a second `&mut` to it. GSP-RM
@@ -15968,23 +15994,62 @@ pub(crate) fn rusd_hwmon_sample(
     os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
     g: &mut Ga10xGpu,
 ) -> nv_rs_core::gpu::hwmon_telemetry::HwmonSample {
+    rusd_hwmon_sample_with_gap(node, os, g, 0)
+}
+
+/// Reads fresh RUSD hwmon telemetry for either GMCAPI (`g.gmc()`) or R580 shadow mode (`b.shadow`)
+/// (stock divergence SD-essaim-2).
+/// On R580, refreshes page 0 from GSP-RM's page 1 first and widens the change-detection window up to
+/// `min(poll_ms + interval + 500, 5000)` ms so caller-driven polling (e.g. `hwmon_poll_ms=1500`) keeps
+/// advancing RUSD instead of falling back to 5-6 RPCs per poll.
+#[inline(never)]
+pub(crate) fn rusd_hwmon_sample_with_gap(
+    node: &mut Node,
+    os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
+    g: &mut Ga10xGpu,
+    min_poll_gap_ms: u32,
+) -> nv_rs_core::gpu::hwmon_telemetry::HwmonSample {
     use nv_rs_core::gpu::hwmon_telemetry as ht;
-    if !g.gmc() || !g.rusd_linked {
+    if !g.rusd_linked || (g.gmc() && min_poll_gap_ms != 0) {
         return ht::HwmonSample::default();
     }
     let Some(b) = node.classes.rusd.buffer(g.gpu_id) else {
         return ht::HwmonSample::default();
     };
-    let max_age_ns = (2 * u64::from(b.interval_ms) + 1000) * 1_000_000;
+    if !g.gmc() && !b.shadow {
+        return ht::HwmonSample::default();
+    }
+    if b.shadow {
+        rusd_refresh_gpu(node, g.gpu_id);
+    }
+    let base_window_ms = 2 * u64::from(b.interval_ms) + 1000;
+    let window_ms = if min_poll_gap_ms > 0 {
+        base_window_ms.max(
+            (u64::from(min_poll_gap_ms) + u64::from(b.interval_ms) + 500).min(5000),
+        )
+    } else {
+        base_window_ms
+    };
+    let max_age_ns = window_ms * 1_000_000;
     let Ok(base) = os.kernel_address(b.pages) else {
         return ht::HwmonSample::default();
     };
     let mut access = RusdKernelView {
         base,
-        len: rusd::shared_data_bytes(),
+        len: rusd::object_bytes(b.shadow),
     };
     let now = crate::ga10x_gsp::now_ns();
-    ht::sample_from_rusd(&mut access, &mut g.rusd_fresh, now, max_age_ns)
+    if b.shadow {
+        ht::sample_from_shadow_rusd(
+            &mut access,
+            &mut g.rusd_shadow_fresh,
+            &mut g.rusd_fresh,
+            now,
+            max_age_ns,
+        )
+    } else {
+        ht::sample_from_rusd(&mut access, &mut g.rusd_fresh, now, max_age_ns)
+    }
 }
 
 /// A GPU's RUSD buffer through its kernel mapping, which GSP-RM writes by DMA while it is read: every load is

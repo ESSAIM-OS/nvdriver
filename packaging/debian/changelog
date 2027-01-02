@@ -1,3 +1,11 @@
+nvdriver (0.5.2-1) unstable; urgency=medium
+
+  * Essaim OS RTX 50xx & Blackwell telemetry optimization release synced with dkms.conf (0.5.2).
+  * Subscribe R580/R620 shadow RUSD (0x00de) with RusdShadowFreshness bitmask tracking (-71% hwmon GSP RPCs on 5s+ pollers) and retire unpopulated Blackwell hotspot temp2_input (-ENODATA).
+  * Tune mining defaults: 64 ms TSG timeslices (mining_timeslice_us=65536), mining_aspm_l1=2, PCIe Relaxed Ordering (enable_pcie_relaxed_ordering=1), 256 MB WB high-order page pool, and redundant SET_INTERLEAVE_LEVEL filtering.
+
+ -- Essaim OS <noreply@essaimos.com>  Sat, 02 Jan 2027 19:15:00 +0100
+
 nvdriver (0.5.1-1) unstable; urgency=medium
 
   * Essaim OS mining edition rebased on nvdriver 0.5.0 and synced with dkms.conf (0.5.1).

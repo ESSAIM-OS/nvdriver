@@ -1,4 +1,4 @@
-# nvdriver — Essaim OS Low-Power & Mining Edition (`v0.5.1`)
+# nvdriver — Essaim OS Low-Power & Mining Edition (`v0.5.2`)
 
 <img width="2172" height="724" alt="nvdriver" src="https://github.com/user-attachments/assets/a8c2c70c-a365-4ad2-a738-7e89e749555e" />
 
@@ -6,13 +6,14 @@
 > **Upstream Project (Linux):** **[`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver)** ([nvdriver.io](https://nvdriver.io)) · *(Windows upstream: [`nvdriver/nvdriver-windows`](https://github.com/nvdriver/nvdriver-windows))*
 
 > [!IMPORTANT]
-> **Essaim OS Optimized Fork (`v0.5.1`) — Unofficial Third-Party Open-Source Driver (Non-NVIDIA)**
+> **Essaim OS Optimized Fork (`v0.5.2`) — Unofficial Third-Party Open-Source Driver (Non-NVIDIA)**
 >
 > `ESSAIM-OS/nvdriver` (`nvidia_rs.ko`) is the **Essaim OS low-power & GPU mining optimized fork** of [`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver). It is an independent, clean-room `#![no_std]` Rust Linux kernel driver and is **NOT affiliated with, endorsed, certified, or supported by NVIDIA Corporation** (in Essaim OS, **Official NVIDIA** open kernel modules remain the default recommended driver, and switching to `nvdriver` runs under a 10-minute supervised trial with automatic rollback).
 >
-> **What Essaim OS adds on top of upstream (`branch: essaim`, release `v0.5.1`):**
-> - **Realtime `mining_mode=1` WFI `16 ms` compute scheduler** (eliminates `CILP`/`GFXP` preemption hashrate dips and `4 Hz` `gpu_nice` lock polling — **`+1.52 TH/s` rock-solid** vs stock `nvidia.ko 620.70.10` on `2× RTX 5080`, **`-32 %` kernel RAM**).
-> - **Companion PCI `D3hot` + compliant ASPM L1** (automatically suspends idle GPU HDMI audio / USB-C PCI functions in `P8` idle).
+> **What Essaim OS adds on top of upstream (`branch: essaim`, release `v0.5.2`):**
+> - **Realtime `mining_mode=1` WFI `64 ms` compute scheduler** (eliminates `CILP`/`GFXP` preemption hashrate dips, `4 Hz` `gpu_nice` lock polling, and redundant `SET_INTERLEAVE_LEVEL` RPCs — **`+1.52 TH/s` rock-solid** vs stock `nvidia.ko 620.70.10` on `2× RTX 5080`, **`-32 %` kernel RAM**).
+> - **Zero-RPC R580/R620 Shadow RUSD `hwmon` Telemetry (`0x00de` + `SD-essaim-2`)** (cuts 5 s+ agent/monitor `hwmon` refreshes from `7` GSP RPCs / `~7.0 ms` down to **`2` RPCs / `1.3–2.2 ms`, `-71 %`**, and cleanly retires unpopulated Blackwell `RTX 50xx` `temp2_input` hotspot sentinels with `-ENODATA`).
+> - **Companion PCI `D3hot` + ASPM L1 (`mining_aspm_l1=2`), PCIe Relaxed Ordering & `256 MB` WB Pool** (automatically suspends idle GPU HDMI audio / USB-C PCI functions, enables PCIe Relaxed Ordering, and pre-backs compute page pools).
 > - **Full R620 (`620.70.x`) NVML control translations** (`nvidia-smi -pl` power limits, manual/default fan control + live `hwmon` `pwm1`/`fan1_input`, and **GDDR7 VRAM junction temperature** `temp3_input` alongside `12V-2x6` per-pin current monitoring).
 > - **Per-GPU sysfs low-power tuning** across **Blackwell `RTX 50xx` (`GB202`–`GB207`)**, **Turing–Ada (`RTX 20xx`–`40xx`)**, and **pre-Turing (`Volta` / `Pascal`)**: GDDR7 `P5` `810 MHz` DRAM lock, V/F core voltage lock, `2 s` `P8` idle decay, and live runtime PCIe Gen1–Gen5 link retraining. See **[docs/ESSAIM_MINING.md](docs/ESSAIM_MINING.md)**.
 
@@ -21,7 +22,7 @@ builds `nvidia_rs.ko`, a drop-in replacement for NVIDIA's proprietary kernel dri
 userspace**: `libcuda.so`, `nvidia-smi`/NVML, NVENC/NVDEC, Vulkan/OpenGL, PyTorch, cuDNN, NCCL and `llama.cpp`.
 
 **Contents:** [What is it about?](#what-is-it-about) ·
-[Low-power & mining (`0.5.1`)](#essaim-os-low-power--mining-optimizations-051) ·
+[Low-power & mining (`0.5.2`)](#essaim-os-low-power--mining-optimizations-052) ·
 [What works today](#what-works-today) ·
 [Build for your GPU](#build-nvdriver-for-your-gpu) · [How to contribute](#how-to-contribute) ·
 [Documentation](#documentation) · [Credits](#credits)
@@ -46,14 +47,15 @@ userspace**: `libcuda.so`, `nvidia-smi`/NVML, NVENC/NVDEC, Vulkan/OpenGL, PyTorc
 
 ---
 
-## Essaim OS Low-Power & Mining Optimizations (`0.5.1`)
+## Essaim OS Low-Power & Mining Optimizations (`0.5.2`)
 
-All discrete Blackwell **`RTX 50xx`** GPUs (`GB202` RTX 5090, `GB203` RTX 5080 / 5070 Ti, `GB205` RTX 5070, `GB206` RTX 5060 Ti / 5060, `GB207` RTX 5050) and Turing–Ada GSP-RM GPUs share the unified GSP-RM `0x2080_e0af` (`PERF_LIMITS_SET_STATUS_V2`) frequency/voltage locks, R620 (`620.70.x`) NVML control translations, and the `mining_mode=1` WFI compute scheduler in **`0.4.2`**. Full architecture, per-generation `modprobe.d` profiles, `hwmon` sensor reference, and safe rollback instructions are documented in **[docs/ESSAIM_MINING.md](docs/ESSAIM_MINING.md)**.
+All discrete Blackwell **`RTX 50xx`** GPUs (`GB202` RTX 5090, `GB203` RTX 5080 / 5070 Ti, `GB205` RTX 5070, `GB206` RTX 5060 Ti / 5060, `GB207` RTX 5050) and Turing–Ada GSP-RM GPUs share the unified GSP-RM `0x2080_e0af` (`PERF_LIMITS_SET_STATUS_V2`) frequency/voltage locks, R580/R620 shadow RUSD (`0x00de`) `hwmon` telemetry, R620 (`620.70.x`) NVML control translations, and the `mining_mode=1` WFI compute scheduler in **`0.5.2`**. Full architecture, per-generation `modprobe.d` profiles, `hwmon` sensor reference, and safe rollback instructions are documented in **[docs/ESSAIM_MINING.md](docs/ESSAIM_MINING.md)**.
 
-| Parameter / RM Translation (`/sys/module/nvidia_rs/parameters/`) | `0.5.1` Behavior |
+| Parameter / RM Translation (`/sys/module/nvidia_rs/parameters/`) | `0.5.2` Behavior |
 |---|---|
-| `mining_mode=1` (`0644`, default `1`) | Dedicated realtime compute scheduler: forces `WFI` preemption on `0x2080_1210` (eliminating `CILP`/`GFXP` compute trap dips), assigns `Realtime` priority + `HIGH` runlist interleave + `16 ms` (`16 384 µs`) TSG timeslices (`0xa06c_0103`), disables `4 Hz` (`250 ms`) `gpu_nice` `rmapi_lock` polling, and silences `UVM open` kernel log spam. |
-| Companion PCI `D3hot` + ASPM L1 (automatic under `mining_mode=1`) | Power-gates unbound/idle sibling NVIDIA PCI functions (`0x0403` HDMI Audio, `0x0c03` USB xHCI, `0x0c80` UCSI USB-C) on each GPU slot into `D3hot` and enables `PCIE_LINK_STATE_L1 \| PCIE_LINK_STATE_CLKPM` (restoring `D0` cleanly on `mining_mode=0` or module unload). |
+| `mining_mode=1` + `mining_timeslice_us=65536` (`0644`, defaults `1` / `65536`) | Dedicated realtime compute scheduler: forces `WFI` preemption on `0x2080_1210` (eliminating `CILP`/`GFXP` compute trap dips), assigns `Realtime` priority + `HIGH` runlist interleave + `64 ms` (`65 536 µs`) TSG timeslices (`0xa06c_0103`), skips redundant `SET_INTERLEAVE_LEVEL` RPCs, disables `4 Hz` (`250 ms`) `gpu_nice` `rmapi_lock` polling, and silences `UVM open` kernel log spam. |
+| R580/R620 shadow RUSD `hwmon` (`0x00de` + `SD-essaim-2`) & Blackwell hotspot guard | Subscribes `500 ms` GSP-RM DMA shadow RUSD telemetry with `RusdShadowFreshness` bitmask tracking (reducing 5 s+ monitor refreshes from `7` RPCs / `~7.0 ms` to `2` RPCs / `1.3–2.2 ms`, `-71 %`) and retires unpopulated Blackwell `temp2_input` (`>= 250 °C` sentinel) with `-ENODATA`. |
+| Companion PCI `D3hot` + `mining_aspm_l1=2` + `enable_pcie_relaxed_ordering=1` + `wb_highorder_pool_mb=256` | Power-gates unbound/idle sibling NVIDIA PCI functions (`0x0403` HDMI Audio, `0x0c03` USB xHCI, `0x0c80` UCSI USB-C) into `D3hot`, enables `PCIE_LINK_STATE_L1 \| PCIE_LINK_STATE_CLKPM` (`mining_aspm_l1=2`), enables PCIe Relaxed Ordering, and maintains a `256 MB` high-order WB page pool. |
 | R620 fan speed & fan curve (`0x2080_8530` / `0x2080_c531` / `0x2080_852f`) | Translates R620/R595 `FAN_COOLER_GET_CONTROL` (`0x2080_8530`) and `FAN_COOLER_SET_CONTROL` (`0x2080_c531`) onto R580 GSP-RM (`nvmlDeviceSetFanSpeed_v2` / `nvmlDeviceSetDefaultFanSpeed_v2`), and mirrors `0x2080_852f` (`FAN_COOLER_GET_STATUS`) live to `/sys/class/hwmon` `pwm1` (`0–255`) and `fan1_input` (RPM). |
 | R620 power limit & GDDR7 VRAM thermal (`0x2080_a61a` / `0x2080_e61b` / `0x2080_853a`) | Unlocks `nvidia-smi -pl <W>` (`PMGR_PWR_POLICY_GET/SET_CONTROL`) on R620 userspace and exposes GDDR7 VRAM junction temperature (`THERMAL_CHANNEL_GET_INFO` `0x2080_853a` -> `hwmon` `temp3_input` `mem`), alongside opt-in `hwmon_12vhpwr_pins=1\|2` `12V-2x6` rail telemetry. |
 | `mem_clk_max_mhz` / `mem_clk_max_map` + `mem_clk_lock=1` (`0644`) | Locks GDDR6/GDDR6X/GDDR7 DRAM (`MCLK`, `CLK_DOMAIN_MCLK = 0x10`) `MIN == MAX` (`0x78` + `0x75` via `0x2080_e0af`), e.g. `810` or `0000:01:00.0=810` to drop `RTX 50xx` GDDR7 from `15 001 MHz` (`P0`) into `810 MHz` (`P5`). |
@@ -214,7 +216,7 @@ The project milestones group this by architecture: [docs/MILESTONES.md](docs/MIL
 
 ## Documentation
 
-- **[docs/ESSAIM_MINING.md](docs/ESSAIM_MINING.md)**: Essaim OS `0.5.1` low-power & mining architecture, DKMS/source build, per-GPU `modprobe.d` & sysfs reference (`RTX 50xx` through Pascal), `hwmon` sensors (`VRAM` junction, `12V-2x6` rail, live `pwm1`/`fan1_input`), and safe rollback to `nvidia.ko`
+- **[docs/ESSAIM_MINING.md](docs/ESSAIM_MINING.md)**: Essaim OS `0.5.2` low-power & mining architecture, DKMS/source build, per-GPU `modprobe.d` & sysfs reference (`RTX 50xx` through Pascal), `hwmon` sensors (R580 shadow RUSD, `VRAM` junction, `12V-2x6` rail, live `pwm1`/`fan1_input`), and safe rollback to `nvidia.ko`
 - [docs/INSTALL.md](docs/INSTALL.md): install guide per distribution, Secure Boot, troubleshooting, rollback
 - [docs/DESKTOP.md](docs/DESKTOP.md): Stage 1 and Stage 2 desktop, boot entries, bridges for the stock modules
 - [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md): what does not work yet
