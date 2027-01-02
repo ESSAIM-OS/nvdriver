@@ -616,13 +616,6 @@ static int mining_mode = 0;
 static int mining_mode = 1;
 #endif
 static unsigned int mining_timeslice_us = 16384;
-static atomic64_t nv_rs_gpu_nice_param_gen = ATOMIC64_INIT(1);
-static u64 nv_rs_gpu_nice_applied_gen;
-
-static inline void nv_rs_gpu_nice_bump_param_gen(void)
-{
-    atomic64_inc(&nv_rs_gpu_nice_param_gen);
-}
 
 bool nv_rs_mining_mode(void)
 {
@@ -631,12 +624,7 @@ bool nv_rs_mining_mode(void)
 
 static void nv_rs_gpu_nice_apply_params_locked(bool drain)
 {
-    u64 gen;
-
     if (!nv_rs_rmapi_state)
-        return;
-    gen = (u64)atomic64_read(&nv_rs_gpu_nice_param_gen);
-    if (!drain && nv_rs_gpu_nice_applied_gen == gen)
         return;
     (void)nv_rs_gpu_nice_set_mining_timeslice(nv_rs_rmapi_state,
                                               READ_ONCE(mining_timeslice_us),
@@ -649,7 +637,6 @@ static void nv_rs_gpu_nice_apply_params_locked(bool drain)
                                     READ_ONCE(gpu_desktop_boost) ? 1 : 0,
                                     -1,
                                     drain);
-    nv_rs_gpu_nice_applied_gen = gen;
 }
 
 static void nv_rs_gpu_nice_schedule_if_active(bool has_tracked)
@@ -678,7 +665,6 @@ static int nv_rs_gpu_nice_param_set(const char *val, const struct kernel_param *
         if (nv_rs_rmapi_lock_acquire_interruptible())
             return -ERESTARTSYS;
         WRITE_ONCE(*(int *)kp->arg, v);
-        nv_rs_gpu_nice_bump_param_gen();
         if (nv_rs_rmapi_state && !atomic_read(&nv_rs_gpu_nice_stopping)) {
             nv_rs_gpu_nice_apply_params_locked(true);
             has_tracked = nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
@@ -687,7 +673,6 @@ static int nv_rs_gpu_nice_param_set(const char *val, const struct kernel_param *
         nv_rs_gpu_nice_schedule_if_active(has_tracked);
     } else {
         WRITE_ONCE(*(int *)kp->arg, v);
-        nv_rs_gpu_nice_bump_param_gen();
     }
     return 0;
 }
@@ -719,7 +704,6 @@ static int nv_rs_mining_mode_param_set(const char *val, const struct kernel_para
         if (nv_rs_rmapi_lock_acquire_interruptible())
             return -ERESTARTSYS;
         WRITE_ONCE(*(int *)kp->arg, v);
-        nv_rs_gpu_nice_bump_param_gen();
         if (nv_rs_rmapi_state && !atomic_read(&nv_rs_gpu_nice_stopping)) {
             nv_rs_gpu_nice_apply_params_locked(true);
             has_tracked = nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
@@ -731,7 +715,6 @@ static int nv_rs_mining_mode_param_set(const char *val, const struct kernel_para
             nv_rs_gpu_nice_schedule_if_active(has_tracked);
     } else {
         WRITE_ONCE(*(int *)kp->arg, v);
-        nv_rs_gpu_nice_bump_param_gen();
     }
 #ifndef NV_RS_PCI_TEST_EDU
     nv_rs_pci_sync_companion_pm(v != 0);
@@ -761,13 +744,11 @@ static int nv_rs_mining_timeslice_param_set(const char *val, const struct kernel
         if (nv_rs_rmapi_lock_acquire_interruptible())
             return -ERESTARTSYS;
         WRITE_ONCE(*(unsigned int *)kp->arg, v);
-        nv_rs_gpu_nice_bump_param_gen();
         if (nv_rs_rmapi_state && !atomic_read(&nv_rs_gpu_nice_stopping))
             nv_rs_gpu_nice_apply_params_locked(true);
         mutex_unlock(&nv_rs_rmapi_lock);
     } else {
         WRITE_ONCE(*(unsigned int *)kp->arg, v);
-        nv_rs_gpu_nice_bump_param_gen();
     }
     return 0;
 }
@@ -2665,11 +2646,9 @@ static ssize_t nv_rs_proc_gpu_prio_write(struct file *file, const char __user *u
             return -ERESTARTSYS;
         if (strcmp(cmd, "auto") == 0) {
             WRITE_ONCE(gpu_nice_auto, (int)v);
-            nv_rs_gpu_nice_bump_param_gen();
             rc = nv_rs_gpu_nice_set_policy(nv_rs_rmapi_state, (int)v, -1, -1, true);
         } else if (strcmp(cmd, "desktop_boost") == 0) {
             WRITE_ONCE(gpu_desktop_boost, (int)v);
-            nv_rs_gpu_nice_bump_param_gen();
             rc = nv_rs_gpu_nice_set_policy(nv_rs_rmapi_state, -1, (int)v, -1, true);
         } else {
             rc = nv_rs_gpu_nice_set_policy(nv_rs_rmapi_state, -1, -1, (int)v, true);
@@ -18399,7 +18378,6 @@ int nv_rs_rmapi_node_init(void)
                                     gpu_desktop_boost ? 1 : 0,
                                     1,
                                     false);
-    nv_rs_gpu_nice_applied_gen = (u64)atomic64_read(&nv_rs_gpu_nice_param_gen);
     {
         /* The chipset input of the host capabilities: the first host bridge the PCI core
          * lists (configuration ids only; nothing of a GPU is touched). */

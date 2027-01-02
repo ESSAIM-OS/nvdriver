@@ -1189,6 +1189,7 @@ pub(crate) struct Ga10xGpu {
     /// Bit 0 = `hwmon_therm_ch`, bit 1 = `hwmon_therm_hotspot_ch`, bit 2 = `hwmon_therm_mem_ch`.
     hwmon_therm_valid_bits: u8,
     hwmon_hotspot_dead_streak: u8,
+    hwmon_hotspot_retry_skips: u8,
     hwmon_pwr_mask: u32,
     hwmon_pwr_policy_hint: u8,
     hwmon_pwr_policy_idx: u8,
@@ -1247,8 +1248,6 @@ pub(crate) struct Ga10xGpu {
     /// When each RUSD section the hwmon sample reads last changed (`hwmon_telemetry::RusdFreshness`); reset whenever
     /// the buffer is linked to a GSP-RM.
     pub rusd_fresh: nv_rs_core::gpu::hwmon_telemetry::RusdFreshness,
-    /// Per-section GPU PTIMER anchor tracking for R580 shadow RUSD (`all-zero valid for Heap::zeroed()`).
-    pub rusd_shadow_fresh: nv_rs_core::gpu::hwmon_telemetry::RusdShadowFreshness,
     /// The kernel address and length of the RUSD buffer bytes userspace maps (the 620 copy of a shadow buffer),
     /// set while [`Self::rusd_linked`]: where the kernel side writes the stock CPU-RM's `bar1MemoryInfo` and
     /// `pmaMemoryInfo` (`gsp_route::rusd_write_bar1`, `gsp_route::rusd_mem_refresh`). The buffer is the RM API
@@ -3836,9 +3835,17 @@ impl Ga10xGpu {
                 bits |= 1 << 2;
             }
         }
+        let prev_hotspot_retired = self.hwmon_hotspot_dead_streak >= 2
+            && (self.hwmon_therm_valid_bits & (1 << 1)) == 0
+            && map.gpu_hotspot == Some(self.hwmon_therm_hotspot_ch);
         if bits != 0 {
+            if prev_hotspot_retired {
+                bits &= !(1 << 1);
+            } else {
+                self.hwmon_hotspot_dead_streak = 0;
+                self.hwmon_hotspot_retry_skips = 0;
+            }
             self.hwmon_therm_valid_bits = bits;
-            self.hwmon_hotspot_dead_streak = 0;
             self.hwmon_disc.therm_ch_state = nv_rs_core::gpu::hwmon_telemetry::PROBE_READY;
         }
     }
@@ -4332,13 +4339,18 @@ impl Ga10xGpu {
         // outlast the adapter's entire served-age window. Date the batch
         // conservatively from the first live request, after static discovery.
         let started_ns = ga10x_gsp::now_ns();
+        let mut batch_measured_ns = started_ns;
         #[cfg(not(nv_rs_edu_guest))]
         {
             // SAFETY: caller holds the RM API node lock (same precondition as `self.gmc()` above).
-            let rusd = unsafe {
-                crate::rmapi_node::ga10x_rusd_hwmon_sample_r580(self, hwmon_poll_ms_val())
+            let rusd_earliest_ns = unsafe {
+                crate::rmapi_node::ga10x_rusd_hwmon_sample_r580(self, started_ns, &mut s)
             };
-            s.merge_rusd_r580(&rusd);
+            if let Some(t) = rusd_earliest_ns {
+                if t < batch_measured_ns {
+                    batch_measured_ns = t;
+                }
+            }
         }
         self.poll_hwmon_live(&mut s);
         // Static limits persist and pins carry their own acquisition age.
@@ -4347,8 +4359,8 @@ impl Ga10xGpu {
             | ht::VALID_POWER_CAP
             | ht::VALID_PIN_TELEMETRY;
         if s.valid_mask & !independent != 0 {
-            // Match NV_RS_HWMON_ACTIVE_MAX_AGE_MS in hwmon_adapter.c.
-            s.set_source_age(started_ns, 2_000_000_000);
+            // Match NV_RS_HWMON_ACTIVE_MAX_AGE_MS in hwmon_adapter.c, preserving the oldest RUSD measurement time.
+            s.set_source_age(batch_measured_ns, 2_000_000_000);
         }
         s
     }
@@ -4364,6 +4376,19 @@ impl Ga10xGpu {
         pin_now_ns: impl Fn() -> u64,
     ) {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
+        const HOTSPOT_RETRY_POLLS: u8 = 64;
+        if self.hwmon_disc.therm_ch_state == ht::PROBE_READY
+            && self.hwmon_hotspot_dead_streak >= 2
+            && (self.hwmon_therm_valid_bits & (1 << 1)) == 0
+            && self.hwmon_therm_hotspot_ch < 32
+        {
+            if self.hwmon_hotspot_retry_skips > 1 {
+                self.hwmon_hotspot_retry_skips -= 1;
+            } else {
+                self.hwmon_hotspot_retry_skips = 0;
+                self.hwmon_therm_valid_bits |= 1 << 1;
+            }
+        }
         let therm_map = self.hwmon_therm_map();
         let mut therm_need_mask = 0u32;
         if let Some(ch) = therm_map.gpu_edge {
@@ -4402,17 +4427,25 @@ impl Ga10xGpu {
                     if polled_hotspot_ch.is_some() {
                         if (s.valid_mask & ht::VALID_TEMP_HOTSPOT) != 0 {
                             self.hwmon_hotspot_dead_streak = 0;
+                            self.hwmon_hotspot_retry_skips = 0;
                         } else if hotspot_unpopulated {
                             self.hwmon_hotspot_dead_streak =
                                 self.hwmon_hotspot_dead_streak.saturating_add(1);
                             if self.hwmon_hotspot_dead_streak >= 2 {
                                 self.hwmon_therm_valid_bits &= !(1u8 << 1);
+                                self.hwmon_hotspot_retry_skips = HOTSPOT_RETRY_POLLS;
                             }
+                        } else {
+                            self.hwmon_hotspot_dead_streak = 0;
                         }
                     }
                 }
                 Err(SubdevCtrlErr::Transport) => return,
-                Err(_) => {}
+                Err(_) => {
+                    if polled_hotspot_ch.is_some() {
+                        self.hwmon_hotspot_dead_streak = 0;
+                    }
+                }
             }
         }
         let mut pmgr_pin_snap = nv_rs_core::gpu::hwmon_12vhpwr::PinTelemetrySnapshot::default();
@@ -9147,6 +9180,14 @@ mod tests {
                             vram_junc: Some(2),
                         }
                     );
+
+                    // Redundant client GET_INFO for the same hotspot channel preserves retirement.
+                    g.record_hwmon_therm_map(ht::ThermalChannelMap {
+                        gpu_edge: Some(1),
+                        gpu_hotspot: Some(0),
+                        vram_junc: Some(2),
+                    });
+                    assert_eq!(g.hwmon_therm_map().gpu_hotspot, None);
 
                     // Next poll skips `0x2080_853b` completely when RUSD already gave edge and VRAM.
                     let mut s3 = ht::HwmonSample {

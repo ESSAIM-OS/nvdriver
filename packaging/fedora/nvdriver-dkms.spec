@@ -2,7 +2,7 @@
 
 Name:           nvdriver-dkms
 # Bump Version and dkms.conf's PACKAGE_VERSION for any change to the DKMS build inputs.
-Version:        0.5.2
+Version:        0.5.3
 Release:        1%{?dist}
 Summary:        Open-source Rust Linux kernel driver for NVIDIA GPUs (DKMS)
 
@@ -566,6 +566,9 @@ fi
 %config(noreplace) %{_sysconfdir}/modprobe.d/nvdriver.conf
 
 %changelog
+* Sat Jan 02 2027 Essaim OS <noreply@essaimos.com> - 0.5.3-1
+- Direct BAR0 PTIMER shadow RUSD age verification with VALID_SOURCE_AGE propagation, periodic Blackwell hotspot retry, and kernel-unit / QEMU guest symbol sync.
+
 * Sat Jan 02 2027 Essaim OS <noreply@essaimos.com> - 0.5.2-1
 - Subscribe R580 shadow RUSD (0x00de) with RusdShadowFreshness (-71% hwmon GSP RPCs), retire unpopulated Blackwell hotspot temp2_input, and tune 64 ms TSG / ASPM L1 / PCIe RO / 256 MB WB pool mining defaults.
 

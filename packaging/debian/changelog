@@ -1,3 +1,10 @@
+nvdriver (0.5.3-1) unstable; urgency=medium
+
+  * Essaim OS 0.5.3 synced with dkms.conf (0.5.3): replace stateful shadow RUSD tracking with direct BAR0 PTIMER section age verification and preserve VALID_SOURCE_AGE across merge_rusd_r580.
+  * Harden Blackwell hotspot sentinel retirement across redundant GET_INFO calls with 64-poll periodic retry, remove rmapi_node param_gen, and sync kernel-unit / QEMU guest build symbols.
+
+ -- Essaim OS <noreply@essaimos.com>  Sat, 02 Jan 2027 20:35:00 +0100
+
 nvdriver (0.5.2-1) unstable; urgency=medium
 
   * Essaim OS RTX 50xx & Blackwell telemetry optimization release synced with dkms.conf (0.5.2).

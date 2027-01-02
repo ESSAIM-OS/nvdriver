@@ -5696,6 +5696,7 @@ mod tests {
             &pol,
             true,
             true,
+            true,
             false,
             |c| {
                 errs[err_n] = c;
@@ -5745,6 +5746,7 @@ mod tests {
             0x10,
             &pol,
             true,
+            false,
             false,
             false,
             |_| {},
@@ -5822,6 +5824,7 @@ mod tests {
             true,
             false,
             false,
+            false,
             |_| {},
         );
         assert_eq!(outcome_full, SchedSyncOutcome::UnchangedFailed);
@@ -5869,6 +5872,7 @@ mod tests {
             0x10,
             &pol,
             true,
+            false,
             false,
             false,
             |_| {},

@@ -943,25 +943,21 @@ pub(crate) unsafe fn ga10x_rusd_hwmon_sample(
     }
 }
 
-/// R580 shadow RUSD hwmon sample (`gsp_route::rusd_hwmon_sample_with_gap`), empty without the RM API node.
+/// Populates `out` in place from R580 shadow RUSD (`gsp_route::rusd_hwmon_sample_r580`).
 /// The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn ga10x_rusd_hwmon_sample_r580(
     g: &mut crate::ga10x::Ga10xGpu,
-    hwmon_poll_ms: u32,
-) -> nv_rs_core::gpu::hwmon_telemetry::HwmonSample {
+    host_now_ns: u64,
+    out: &mut nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
+) -> Option<u64> {
     // SAFETY: caller holds `nv_rs_rmapi_lock` and guarantees `RMAPI_NODE_PTR` points to the live `Node` while non-null.
     unsafe {
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
-            return nv_rs_core::gpu::hwmon_telemetry::HwmonSample::default();
+            return None;
         }
-        crate::gsp_route::rusd_hwmon_sample_with_gap(
-            &mut *node_ptr,
-            &mut KernelOs,
-            g,
-            hwmon_poll_ms,
-        )
+        crate::gsp_route::rusd_hwmon_sample_r580(&mut *node_ptr, &mut KernelOs, g, host_now_ns, out)
     }
 }
 

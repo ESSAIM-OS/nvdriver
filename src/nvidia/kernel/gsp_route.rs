@@ -15964,7 +15964,6 @@ pub(crate) fn rusd_link(
     // out of the shadow RUSD page without issuing per-poll RPCs.
     node.classes.rusd.add_kernel_mask(gpu, rusd::hwmon_poll_mask());
     g.rusd_fresh = nv_rs_core::gpu::hwmon_telemetry::RusdFreshness::new();
-    g.rusd_shadow_fresh.reset();
     // the hwmon adapter drops values it read in an earlier session, however fresh they are
     crate::ga10x::rusd_session_begin(gpu);
     // through `g`, which this path already holds: a lookup (`rusd_send`) would make a second `&mut` to it. GSP-RM
@@ -15994,43 +15993,14 @@ pub(crate) fn rusd_hwmon_sample(
     os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
     g: &mut Ga10xGpu,
 ) -> nv_rs_core::gpu::hwmon_telemetry::HwmonSample {
-    rusd_hwmon_sample_with_gap(node, os, g, 0)
-}
-
-/// Reads fresh RUSD hwmon telemetry for either GMCAPI (`g.gmc()`) or R580 shadow mode (`b.shadow`)
-/// (stock divergence SD-essaim-2).
-/// On R580, refreshes page 0 from GSP-RM's page 1 first and widens the change-detection window up to
-/// `min(poll_ms + interval + 500, 5000)` ms so caller-driven polling (e.g. `hwmon_poll_ms=1500`) keeps
-/// advancing RUSD instead of falling back to 5-6 RPCs per poll.
-#[inline(never)]
-pub(crate) fn rusd_hwmon_sample_with_gap(
-    node: &mut Node,
-    os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
-    g: &mut Ga10xGpu,
-    min_poll_gap_ms: u32,
-) -> nv_rs_core::gpu::hwmon_telemetry::HwmonSample {
     use nv_rs_core::gpu::hwmon_telemetry as ht;
-    if !g.rusd_linked || (g.gmc() && min_poll_gap_ms != 0) {
+    if !g.rusd_linked || !g.gmc() {
         return ht::HwmonSample::default();
     }
     let Some(b) = node.classes.rusd.buffer(g.gpu_id) else {
         return ht::HwmonSample::default();
     };
-    if !g.gmc() && !b.shadow {
-        return ht::HwmonSample::default();
-    }
-    if b.shadow {
-        rusd_refresh_gpu(node, g.gpu_id);
-    }
-    let base_window_ms = 2 * u64::from(b.interval_ms) + 1000;
-    let window_ms = if min_poll_gap_ms > 0 {
-        base_window_ms.max(
-            (u64::from(min_poll_gap_ms) + u64::from(b.interval_ms) + 500).min(5000),
-        )
-    } else {
-        base_window_ms
-    };
-    let max_age_ns = window_ms * 1_000_000;
+    let max_age_ns = (2 * u64::from(b.interval_ms) + 1000) * 1_000_000;
     let Ok(base) = os.kernel_address(b.pages) else {
         return ht::HwmonSample::default();
     };
@@ -16038,18 +16008,44 @@ pub(crate) fn rusd_hwmon_sample_with_gap(
         base,
         len: rusd::object_bytes(b.shadow),
     };
-    let now = crate::ga10x_gsp::now_ns();
-    if b.shadow {
-        ht::sample_from_shadow_rusd(
-            &mut access,
-            &mut g.rusd_shadow_fresh,
-            &mut g.rusd_fresh,
-            now,
-            max_age_ns,
-        )
-    } else {
-        ht::sample_from_rusd(&mut access, &mut g.rusd_fresh, now, max_age_ns)
+    ht::sample_from_rusd(
+        &mut access,
+        &mut g.rusd_fresh,
+        crate::ga10x_gsp::now_ns(),
+        max_age_ns,
+    )
+}
+
+/// Populates `out` in place with fresh R580 shadow RUSD hwmon telemetry using live BAR0 `PTIMER`
+/// section timestamps (stock divergence SD-essaim-2).
+/// Refreshes page 0 from GSP-RM's page 1 first, latches GPU BAR0 `PTIMER` (`tmr::time_ns`), and
+/// enforces the strict `2 * interval_ms + 1000` (`2.0 s`) freshness bound without widening.
+#[inline(never)]
+pub(crate) fn rusd_hwmon_sample_r580(
+    node: &mut Node,
+    os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
+    g: &mut Ga10xGpu,
+    host_now_ns: u64,
+    out: &mut nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
+) -> Option<u64> {
+    use nv_rs_core::gpu::hwmon_telemetry as ht;
+    if !g.rusd_linked || g.gmc() {
+        return None;
     }
+    let b = node.classes.rusd.buffer(g.gpu_id)?;
+    if !b.shadow {
+        return None;
+    }
+    rusd_refresh_gpu(node, g.gpu_id);
+    let r = g.mem.regs;
+    let ptimer_ns = nv_rs_core::rmapi::providers::tmr::time_ns(|reg| r.try_rd(reg).ok()).ok()?;
+    let max_age_ns = (2 * u64::from(b.interval_ms) + 1000) * 1_000_000;
+    let base = os.kernel_address(b.pages).ok()?;
+    let mut access = RusdKernelView {
+        base,
+        len: rusd::object_bytes(true),
+    };
+    ht::sample_from_shadow_rusd_into(&mut access, ptimer_ns, host_now_ns, max_age_ns, out)
 }
 
 /// A GPU's RUSD buffer through its kernel mapping, which GSP-RM writes by DMA while it is read: every load is
@@ -16455,7 +16451,7 @@ mod tests {
                         if cmd == pmgr {
                             wr(&mut params, 4, mask);
                             let rails = p12::parse_pwr_monitor_rail_channels(&info);
-                            ga10x::get(gpu).unwrap().record_hwmon_pwr_rails(rails);
+                            ga10x::get(gpu).unwrap().record_hwmon_pwr_rails(mask, rails);
                         }
                         crate::rmapi_node::TEST_HWMON_SAMPLE.with(|last| last.borrow_mut().take());
                         let mode = ga10x::TEST_HWMON_PINS_MODE.replace(1);
